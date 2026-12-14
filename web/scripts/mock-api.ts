@@ -7,6 +7,11 @@
 //   scenario: live | attention | limited | demo | disabled   (default: MOCK_SCENARIO or live)
 //   device:   online | offline | unknown                     (default: scenario's own)
 //   fail:     save | none     "save" makes PUT /api/settings and /api/device answer 400 field errors
+//   signin:   idle | unavailable | renewal   Claude sign-in panel (default idle); "renewal" starts with a login ending in 5 days
+//   start:    ok | timeout | failed          what POST /api/claude-sign-in/start does
+// Claude sign-in script: passphrase "demo-pass" is right, anything else is wrong (5 in a row lock for 60 s,
+// doubling). The pasted code picks the result: "bad" code_rejected, "nosub" not_subscription, "scope" missing_scope,
+// "fail" failed, "slow" waits 3 s, anything else succeeds and the login then ends in 30 days.
 // GET /__mock/state shows the current choice.
 
 import type {
@@ -34,6 +39,111 @@ const state: { scenario: Scenario; device: DeviceState | null; fail: boolean } =
 };
 
 const now = () => Math.floor(Date.now() / 1000);
+
+const SIGNIN_PASSPHRASE = "demo-pass";
+const signin: {
+  mode: "idle" | "unavailable" | "renewal";
+  start: "ok" | "timeout" | "failed";
+  state: "idle" | "starting" | "awaiting_code" | "verifying" | "succeeded" | "failed";
+  failure: string | null;
+  endsAt: number | null;
+  wrong: number;
+  lockedUntil: number;
+  lockSeconds: number;
+  expiry: ReturnType<typeof setTimeout> | null;
+} = { mode: "idle", start: "ok", state: "idle", failure: null, endsAt: null, wrong: 0, lockedUntil: 0, lockSeconds: 60, expiry: null };
+
+function signinStatus() {
+  const ends = signin.mode === "renewal" && signin.endsAt === null ? now() + 5 * 86400 : signin.endsAt;
+  return {
+    available: signin.mode !== "unavailable",
+    state: signin.state,
+    failure: signin.failure,
+    login_ends_at: ends === null ? null : new Date(ends * 1000).toISOString(),
+    renewal_due: ends !== null && ends - now() < 10 * 86400,
+  };
+}
+
+function signinEnd(state: "idle" | "succeeded" | "failed", failure: string | null = null) {
+  if (signin.expiry) clearTimeout(signin.expiry);
+  signin.expiry = null;
+  signin.state = state;
+  signin.failure = failure;
+}
+
+/** Same check order as the real server: unavailable, lockout, passphrase. Returns an error Response or null. */
+function signinGate(passphrase: unknown): Response | null {
+  if (signin.mode === "unavailable") return json({ error: "unavailable" }, 404);
+  const wait = Math.ceil((signin.lockedUntil - Date.now()) / 1000);
+  if (wait > 0) {
+    return Response.json(
+      { error: "rate_limited", retry_after_seconds: wait },
+      { status: 429, headers: { "Retry-After": String(wait), "Cache-Control": "no-store" } },
+    );
+  }
+  if (passphrase !== SIGNIN_PASSPHRASE) {
+    if (++signin.wrong >= 5) {
+      signin.wrong = 0;
+      signin.lockedUntil = Date.now() + signin.lockSeconds * 1000;
+      signin.lockSeconds = Math.min(signin.lockSeconds * 2, 3600);
+    }
+    return json({ error: "bad_passphrase" }, 401);
+  }
+  signin.wrong = 0;
+  signin.lockSeconds = 60;
+  return null;
+}
+
+async function handleSignin(request: Request, pathname: string): Promise<Response | null> {
+  if (pathname === "/api/claude-sign-in" && request.method === "GET") return json(signinStatus());
+  if (request.method !== "POST") return null;
+  const route = pathname.replace("/api/claude-sign-in/", "");
+  if (!["start", "code", "cancel"].includes(route) || !pathname.startsWith("/api/claude-sign-in/")) return null;
+
+  const body = (await request.json().catch(() => null)) as { passphrase?: unknown; code?: unknown } | null;
+  if (!body || typeof body.passphrase !== "string") return json({ error: "invalid_json" }, 400);
+  if (route === "code" && (typeof body.code !== "string" || body.code.length < 1 || body.code.length > 512)) {
+    return json({ error: "invalid" }, 400);
+  }
+  const denied = signinGate(body.passphrase);
+  if (denied) return denied;
+
+  if (route === "start") {
+    if (signin.state === "starting" || signin.state === "awaiting_code" || signin.state === "verifying") {
+      return json({ error: "busy" }, 409);
+    }
+    signin.state = "starting";
+    signin.failure = null;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (signin.start !== "ok") {
+      signinEnd("failed", signin.start === "timeout" ? "link_timeout" : "failed");
+      return json({ error: signin.start === "timeout" ? "link_timeout" : "failed" }, 502);
+    }
+    signin.state = "awaiting_code";
+    signin.expiry = setTimeout(() => signinEnd("failed", "expired"), 600_000);
+    return json({ url: "https://claude.ai/oauth/authorize?code=true&client_id=mock&state=mock-state" });
+  }
+
+  if (signin.state !== "awaiting_code") return json({ error: "no_session" }, 409);
+  if (route === "cancel") {
+    signinEnd("idle");
+    return json({ state: "idle" });
+  }
+
+  signin.state = "verifying";
+  if (body.code === "slow") await new Promise((resolve) => setTimeout(resolve, 3000));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const rejected: Record<string, string> = { bad: "code_rejected", nosub: "not_subscription", scope: "missing_scope", fail: "failed" };
+  const code = rejected[String(body.code)];
+  if (code) {
+    signinEnd("failed", code);
+    return json({ error: code }, 422);
+  }
+  signin.endsAt = now() + 30 * 86400;
+  signin.mode = "idle";
+  signinEnd("succeeded");
+  return json({ state: "succeeded", login_ends_at: new Date(signin.endsAt * 1000).toISOString() });
+}
 
 let settings: ServerSettings = {
   providers: {
@@ -222,11 +332,19 @@ async function handle(request: Request): Promise<Response> {
     }
     const dev = url.searchParams.get("device");
     if (dev) state.device = dev === "auto" ? null : (dev as DeviceState);
+    const mode = url.searchParams.get("signin");
+    if (mode === "idle" || mode === "unavailable" || mode === "renewal") {
+      signin.mode = mode;
+      signin.endsAt = null;
+      signinEnd("idle");
+    }
+    const startMode = url.searchParams.get("start");
+    if (startMode === "ok" || startMode === "timeout" || startMode === "failed") signin.start = startMode;
     const fail = url.searchParams.get("fail");
     if (fail) state.fail = fail === "save";
     return json(state);
   }
-  if (pathname === "/__mock/state") return json(state);
+  if (pathname === "/__mock/state") return json({ ...state, signin: { mode: signin.mode, start: signin.start, state: signin.state } });
 
   if (!pathname.startsWith("/api/")) return json({ error: "not_found" }, 404);
 
@@ -238,6 +356,9 @@ async function handle(request: Request): Promise<Response> {
       return json({ error: "unsupported_media_type" }, 415);
     }
   }
+
+  const signinResponse = await handleSignin(request, pathname);
+  if (signinResponse) return signinResponse;
 
   if (method === "GET" && pathname === "/api/status") {
     const body: Status = {
