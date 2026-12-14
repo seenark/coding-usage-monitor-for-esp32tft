@@ -42,14 +42,35 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live up -
 
 ## Claude ผ่านสมาชิก Claude.ai
 
-ตัวเก็บ private usage ของ Claude ปิดไว้โดยค่าเริ่มต้น การเข้าสู่ระบบไม่ได้เปิดตัวเก็บโดยอัตโนมัติ ใช้ helper ที่มี Claude Code `2.1.293`:
+ตัวเก็บ private usage ของ Claude ปิดไว้โดยค่าเริ่มต้น การเข้าสู่ระบบไม่ได้เปิดตัวเก็บโดยอัตโนมัติ ใช้ Claude Code `2.1.337` ที่ติดมากับ image ใช้ได้สองทาง ทางแรกคือ Admin app ทางที่สองคือ terminal เป็นทางสำรอง
+
+### จาก Admin app
+
+1. รัน `./scripts/setup.sh` ครั้งแรก (ตอนติดตั้ง หรือครั้งแรกหลังอัปเดตที่มีฟีเจอร์นี้) จะพิมพ์ `Claude sign-in passphrase (shown once, store it now)` เพียงครั้งเดียว เก็บไว้ใน password manager รันซ้ำจะไม่พิมพ์อีก
+2. เริ่ม live server ก่อน การเข้าสู่ระบบผ่านเว็บใช้ได้เมื่อ server ทำงานเท่านั้น (mock server ไม่มี) แล้วเปิด Admin app ไปที่หน้า Claude
+3. กรอก Sign-in passphrase แล้วกด Start sign-in
+4. เปิดลิงก์ ลงชื่อเข้าใช้ด้วยบัญชีสมาชิก Claude ของคุณเอง แล้วคัดลอกรหัสที่ Anthropic แสดง
+5. วางรหัสในหน้าเว็บแล้วกด Submit code
+
+เมื่อสำเร็จ หน้าจะแสดงวันที่ login สิ้นสุด และเตือนล่วงหน้าเมื่อใกล้ถึงวัน ต้องเข้าสู่ระบบใหม่ก่อนวันนั้น การใช้งานไม่ต่ออายุ login ตัวเก็บ Claude จะอ่าน credentials ใหม่โดยไม่ต้อง restart แต่การเข้าสู่ระบบไม่ได้เปิดตัวเก็บ ต้องเปิดเองตามขั้นตอนด้านล่าง
+
+ข้อควรรู้:
+
+- ใช้สำหรับผู้ดูแลคนเดียวบนเครือข่ายส่วนตัวเท่านั้น ห้ามเปิดให้ผู้อื่นใช้ นโยบายของ Anthropic ไม่อนุญาตให้แอปบุคคลที่สามเป็นตัวกลางของ credentials Claude.ai การส่งต่อรหัสใช้ครั้งเดียวเป็นพื้นที่สีเทาที่โปรเจกต์นี้ยอมรับ ดู [ADR 0004](adr/0004-claude-sign-in-from-admin-app-by-driving-official-cli.md)
+- Sign-in passphrase แยกจาก Cloudflare Access เก็บที่ `deploy/state/secrets/claude-signin/passphrase` (`0600`) ถ้าไม่มีไฟล์นี้ ส่วนควบคุมการเข้าสู่ระบบในหน้าเว็บจะใช้ไม่ได้ ถ้าทำ passphrase หาย ให้หยุด server ลบไฟล์นี้ รัน `./scripts/setup.sh` เพื่อสร้างและแสดงค่าใหม่ แล้วเริ่ม server ใหม่ คำสั่ง terminal `./scripts/auth.sh claude login` ใช้ได้ก่อน server ทำงาน
+- ใส่ passphrase ผิดห้าครั้งจะถูกล็อกชั่วคราว เวลารอเพิ่มขึ้นทุกครั้งที่ถูกล็อก
+- ทำได้ทีละหนึ่งการเข้าสู่ระบบ หมดอายุเองใน 10 นาที ยกเลิกได้เฉพาะระหว่างรอรหัส ถ้าลิงก์ไม่ขึ้นใน 20 วินาที หน้าเว็บจะให้ใช้คำสั่งใน terminal
+- ถ้าเข้าสู่ระบบไม่สำเร็จ เซิร์ฟเวอร์ลบ credentials ที่เพิ่งเขียนทิ้ง ต้องเข้าสู่ระบบใหม่ทั้งหมด ไม่มีการกู้ของเดิม
+- ลิงก์ รหัส และ passphrase ไม่ถูกบันทึกใน log
+
+### จาก terminal (ทางสำรอง)
 
 ```sh
 ./scripts/auth.sh claude login
 ./scripts/auth.sh claude status
 ```
 
-helper เลือก subscription login ของ Claude.ai ไม่ใช้ Anthropic Console และไม่รับ API key เปิด URL จาก CLI ในเบราว์เซอร์เครื่องของคุณ แล้วทำขั้นตอนยืนยันตัวตนใน terminal แบบโต้ตอบตามที่ CLI ขอ การแลกข้อมูลยืนยันตัวตนต้องทำผ่าน CLI ทางการเท่านั้น อย่าคัด token ลง command line หรือ env อย่าใช้ `claude setup-token` แทน credentials ของ CLI
+อย่ารันคำสั่งนี้ขณะที่มีการเข้าสู่ระบบผ่านเว็บอยู่ คำสั่งยังหยุด server ก่อนเสมอ ซึ่งทำให้การเข้าสู่ระบบผ่านเว็บสิ้นสุด helper เลือก subscription login ของ Claude.ai ไม่ใช้ Anthropic Console และไม่รับ API key เปิด URL จาก CLI ในเบราว์เซอร์เครื่องของคุณ แล้วทำขั้นตอนยืนยันตัวตนใน terminal แบบโต้ตอบตามที่ CLI ขอ การแลกข้อมูลยืนยันตัวตนต้องทำผ่าน CLI ทางการเท่านั้น อย่าคัด token ลง command line หรือ env อย่าใช้ `claude setup-token` แทน credentials ของ CLI
 
 หากเบราว์เซอร์ไม่เปิดอัตโนมัติ ให้คัดเฉพาะ URL ที่ CLI แสดงไปเปิดเอง และป้อนรหัสผ่าน prompt ทางการ หาก callback ใช้ไม่ได้ ให้ทำขั้นตอน headless/manual login ตาม [คู่มือ Authentication](https://code.claude.com/docs/en/authentication) และ [CLI reference](https://code.claude.com/docs/en/cli-reference) โดยยังอยู่ใน helper เดิมและ mount เดิม ไม่เข้าสู่ console ไม่ fallback ไป API ไม่คัด `.credentials.json` จาก macOS
 
@@ -63,7 +84,7 @@ Claude ใช้ endpoint แบบ private ที่ไม่ใช่ API ส�
 
 ## ยืนยันตัวตนใหม่
 
-ใช้ `./scripts/auth.sh codex login` หรือ `./scripts/auth.sh claude login` เท่านั้น ไม่รัน `docker compose run auth` ขณะ live server ทำงาน ถ้า auth ล้มเหลวให้แก้ไขแล้วรัน helper ใหม่ หลังตรวจสถานะสำเร็จจึงเริ่ม live serverด้วยคำสั่ง `up -d quota-server` ข้างต้น หากล็อกค้างหลังไฟดับ ตรวจว่าไม่มี helper ทำงานด้วย `docker compose --env-file deploy/.env -f deploy/compose.yaml --profile auth ps -a` ก่อนลบ `deploy/.auth-lock` ด้วย `rmdir`
+ใช้หน้า Claude ใน Admin app หรือ `./scripts/auth.sh claude login` สำหรับ Claude และ `./scripts/auth.sh codex login` สำหรับ Codex เท่านั้น ไม่รัน `docker compose run auth` ขณะ live server ทำงาน และไม่รัน `./scripts/auth.sh claude login` ขณะมีการเข้าสู่ระบบผ่านเว็บอยู่ ถ้า auth ล้มเหลวให้แก้ไขแล้วรัน helper ใหม่ หลังตรวจสถานะสำเร็จจึงเริ่ม live serverด้วยคำสั่ง `up -d quota-server` ข้างต้น หากล็อกค้างหลังไฟดับ ตรวจว่าไม่มี helper ทำงานด้วย `docker compose --env-file deploy/.env -f deploy/compose.yaml --profile auth ps -a` ก่อนลบ `deploy/.auth-lock` ด้วย `rmdir`
 
 ## สำรองแบบเข้ารหัส
 

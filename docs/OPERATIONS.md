@@ -81,7 +81,7 @@ Rust server รองรับ `MQTT_TLS=true`, `MQTT_CA_FILE` และ `MQTT_P
 
 Admin app คือหน้าเว็บ + JSON API พอร์ตเดียวจาก `quota-server` (หน้า Overview, Claude, Codex, Server settings, Device, Device setup) container ฟัง `0.0.0.0:8080` ภายใน network ของ Compose และ Compose publish เป็น `${ADMIN_BIND_ADDRESS:-127.0.0.1}:${ADMIN_PORT:-8080}:8080` ฝั่งโฮสต์จึงผูกกับที่อยู่เดียวที่ตั้งไว้ ไม่ใช่ทุก interface `./scripts/setup.sh` ปฏิเสธ `0.0.0.0`, IPv6 และ address สาธารณะ ไฟล์เว็บอยู่ที่ `WEB_DIST_DIR` (ค่าเริ่มต้น `/app/web`) ถ้าไม่มีไดเรกทอรีนี้ `/api/*` ยังทำงานและหน้าอื่นตอบ 404
 
-**ไม่มี login ในแอป** ([ADR 0003](adr/0003-admin-app-protected-by-cloudflare-access-only.md)): หน้า Device setup แสดงรหัสผ่าน MQTT ของ `esp32` และใครเข้าถึงได้ก็เปลี่ยนค่าตั้งได้ ถ้าเปิดผ่าน Cloudflare Tunnel ต้องมี Cloudflare Access policy ที่ถูกต้องก่อน ไม่ใช้ `0.0.0.0` และไม่ forward port จาก router ไม่มี CORS (same-origin) ตัว API ตอบ `Cache-Control: no-store` ส่วน asset ที่มี hash ใน `/assets/` cache ได้ยาว
+**ไม่มี login ในแอป** ([ADR 0003](adr/0003-admin-app-protected-by-cloudflare-access-only.md)): หน้า Device setup แสดงรหัสผ่าน MQTT ของ `esp32` และใครเข้าถึงได้ก็เปลี่ยนค่าตั้งได้ ถ้าเปิดผ่าน Cloudflare Tunnel ต้องมี Cloudflare Access policy ที่ถูกต้องก่อน ไม่ใช้ `0.0.0.0` และไม่ forward port จาก router ไม่มี CORS (same-origin) ตัว API ตอบ `Cache-Control: no-store` ส่วน asset ที่มี hash ใน `/assets/` cache ได้ยาว ข้อยกเว้นเดียวคือการเข้าสู่ระบบ Claude จากหน้า Claude ซึ่งต้องใช้ Sign-in passphrase แยกจาก Cloudflare Access ดู [AUTH.md](AUTH.md) และ [ADR 0004](adr/0004-claude-sign-in-from-admin-app-by-driving-official-cli.md)
 
 | API | ผล |
 |---|---|
@@ -180,6 +180,8 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live up -
 
 ## อัปเกรด
 
+หลัง `git pull` ให้รัน `./scripts/setup.sh` การรันครั้งแรกหลังมีฟีเจอร์เข้าสู่ระบบ Claude ผ่านเว็บจะพิมพ์ Sign-in passphrase ครั้งเดียว เก็บไว้ใน password manager รันซ้ำไม่เปลี่ยนอย่างอื่น
+
 สำรอง auth แบบเข้ารหัสตาม AUTH และหยุด live server ก่อนอัปเกรด Pin Codex, Claude และ SHA256 ทั้ง amd64/arm64 อยู่ใน `deploy/Dockerfile` ตรวจ release metadata ทางการและ flags ก่อนเปลี่ยนรุ่น อย่าใช้ `latest` ของ CLI อย่า download installer แล้วรันโดยไม่ตรวจ hash หลังแก้ pin ให้รัน offline tests และ mock smoke ก่อนบัญชีจริง:
 
 ```sh
@@ -192,4 +194,4 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile mock stop
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live up -d --build mosquitto quota-server
 ```
 
-ถ้าอัปเกรด auth format แล้ว downgrade อาจอ่านข้อมูลไม่ได้ ให้ใช้ CLI ทางการเข้าสู่ระบบใหม่แทนแก้ JSON ด้วยมือ แหล่ง pin: [Codex 0.161.0](https://github.com/openai/codex/releases/tag/rust-v0.161.0), [Claude Code registry](https://registry.npmjs.org/@anthropic-ai/claude-code/2.1.293), [Mosquitto image](https://hub.docker.com/_/eclipse-mosquitto), [Rust official image manifest](https://github.com/docker-library/official-images/blob/master/library/rust)
+ถ้าอัปเกรด auth format แล้ว downgrade อาจอ่านข้อมูลไม่ได้ ให้ใช้ CLI ทางการเข้าสู่ระบบใหม่แทนแก้ JSON ด้วยมือ แหล่ง pin: [Codex 0.161.0](https://github.com/openai/codex/releases/tag/rust-v0.161.0), [Claude Code registry](https://registry.npmjs.org/@anthropic-ai/claude-code/2.1.337), [Mosquitto image](https://hub.docker.com/_/eclipse-mosquitto), [Rust official image manifest](https://github.com/docker-library/official-images/blob/master/library/rust)
