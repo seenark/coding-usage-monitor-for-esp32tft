@@ -8,6 +8,8 @@ pub mod codex;
 pub struct ProviderError {
     pub code: ErrorCode,
     pub retry_after: Option<Duration>,
+    /// The poll did not run (a sign-in owns the credentials). Never a failure to publish.
+    pub deferred: bool,
 }
 
 impl ProviderError {
@@ -15,12 +17,20 @@ impl ProviderError {
         Self {
             code,
             retry_after: None,
+            deferred: false,
+        }
+    }
+    pub fn deferred() -> Self {
+        Self {
+            deferred: true,
+            ..Self::new(ErrorCode::ProcessUnavailable)
         }
     }
     pub fn with_retry_after(code: ErrorCode, retry_after: Duration) -> Self {
         Self {
             code,
             retry_after: Some(retry_after),
+            deferred: false,
         }
     }
 }

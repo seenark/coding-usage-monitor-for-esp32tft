@@ -7,3 +7,4 @@ pub mod mqtt;
 pub mod providers;
 pub mod scheduler;
 pub mod settings;
+pub mod sign_in;

@@ -8,6 +8,7 @@ use quota_server::{
     providers::{claude::ClaudeCollector, codex::CodexCollector},
     scheduler::{Control, Scheduler},
     settings::Store,
+    sign_in::{SignIn, SignInConfig, Timings},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
@@ -65,11 +66,22 @@ async fn serve() -> Result<(), &'static str> {
         tasks.push(tokio::spawn(scheduler(Provider::Codex, &codex).run(
             move |timeout: Duration| Ok(CodexCollector::new(binary.clone(), home.clone(), timeout)),
         )));
-        let directory = config.claude_config_dir;
+        let directory = config.claude_config_dir.clone();
         tasks.push(tokio::spawn(scheduler(Provider::Claude, &claude).run(
             move |timeout: Duration| ClaudeCollector::new(directory.clone(), timeout),
         )));
     }
+    let sign_in = (!config.mock_mode).then(|| {
+        SignIn::new(
+            SignInConfig {
+                binary: config.claude_binary,
+                config_dir: config.claude_config_dir,
+                passphrase_file: config.claude_signin_passphrase_file,
+                timings: Timings::default(),
+            },
+            claude.clone(),
+        )
+    });
     log_device_setup(config.admin.device_setup.as_ref());
     let state = Arc::new(AppState {
         mock: config.mock_mode,
@@ -81,6 +93,7 @@ async fn serve() -> Result<(), &'static str> {
         codex,
         publisher: mqtt.publisher.clone(),
         device_setup: config.admin.device_setup,
+        sign_in,
         web_dist_dir: config.admin.web_dist_dir,
     });
     tasks.push(tokio::spawn(async move {
