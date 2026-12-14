@@ -100,7 +100,9 @@ cd coding-usage-monitor-for-esp32tft
 HOST_UID=$(id -u) HOST_GID=$(id -g) ./scripts/setup.sh
 ```
 
-This creates `deploy/.env`, private state folders (mode `0700`) and two random MQTT passwords. It never prints a password. It is safe to run again.
+This creates `deploy/.env`, private state folders (mode `0700`), two random MQTT passwords and the Claude Sign-in passphrase. It never prints an MQTT password. It is safe to run again.
+
+The first run prints the Sign-in passphrase once, as `Claude sign-in passphrase (shown once, store it now)`. Save it in your password manager now. Later runs keep the same file and print nothing.
 
 Open `deploy/.env` and set the two addresses to your server's LAN IP:
 
@@ -139,10 +141,16 @@ Login runs inside a helper container that stores credentials in `deploy/state/au
 
 **Claude** (optional)
 
+The terminal command works before the server is up and needs no passphrase:
+
 ```sh
 ./scripts/auth.sh claude login    # open the URL, sign in, paste the code if asked
 ./scripts/auth.sh claude status
 ```
+
+Prefer the Admin app? Skip this and use **Claude web sign-in** after step 5. It needs the running server and the Sign-in passphrase from step 2.
+
+- **Signing in does not turn Claude on.** Collection stays off until you enable it (see step 5 and `CLAUDE_PRIVATE_USAGE_ENABLED`).
 
 > **Read this before enabling Claude.** Claude has no official quota API for subscriptions. This project reads the same private OAuth usage endpoint that other community tools use. It is unofficial, can change or be blocked at any time, and you use it at your own risk. That is why it is **off by default**. If it is rejected, the Claude card shows an error and Codex keeps working.
 
@@ -155,6 +163,25 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live up -
 The first start downloads the prebuilt `quota-server` image (about 370 MB on disk, `linux/amd64`) from GitHub Container Registry. You do not need Rust or a compiler. To build from source instead, add `--build` (needs several GB of disk and some patience).
 
 Open `http://192.168.1.50:8080`. To turn Claude on, go to **Server settings**, switch Claude on and save. No restart is needed.
+
+**Claude web sign-in (optional).** Do this now that the server is running. The sign-in needs the live server. The demo server from step 3 does not offer it.
+
+1. Open the Admin app and go to the **Claude** page.
+2. Enter the Sign-in passphrase that `./scripts/setup.sh` printed in step 2, and press **Start sign-in**.
+3. Open the link, sign in with your own Claude subscription account, and copy the code Anthropic shows.
+4. Paste the code into the page and press **Submit code**.
+
+The page then shows when your login ends and warns you before it does. Sign in again before that date. Using Claude does not extend it.
+
+If you lost the passphrase: stop the server, delete `deploy/state/secrets/claude-signin/passphrase`, run `./scripts/setup.sh` to create and print a new one, then start the server again.
+
+Do not run the terminal command from step 4 while a web sign-in is active. It stops the server first, which ends the web sign-in.
+
+- **One operator, private network.** Use this only for your own account on a network you control. Never offer it to other people. Anthropic's policy does not allow third-party apps to intermediate Claude.ai credentials, and relaying the one-time code is a gray area this project accepts ([ADR 0004](docs/adr/0004-claude-sign-in-from-admin-app-by-driving-official-cli.md)).
+- **The passphrase is separate from Cloudflare Access.** It is stored in `deploy/state/secrets/claude-signin/passphrase` (mode `0600`). Without that file the sign-in controls stay disabled.
+- **Lockout.** Five wrong passphrases lock sign-in for a while. The wait grows with each lockout.
+- **Limits.** One sign-in at a time. It expires after 10 minutes. If the link does not appear within 20 seconds, the page tells you to use the terminal command.
+- **A failed sign-in removes the credentials it just wrote.** You then need to sign in again.
 
 Find the values you will type into the device:
 
@@ -234,7 +261,7 @@ Allow port `1883` only from your LAN. Never port-forward the broker. Keep Docker
 
 ### Reach the Admin app from outside (Cloudflare Tunnel)
 
-The Admin app has **no login of its own**. It shows the device MQTT password and can change settings, so if you publish it, put **Cloudflare Access** (or another identity-aware proxy) in front of it first. Point the tunnel at `http://<server-ip>:8080`. Do not publish the app without an access policy. The MQTT password only works inside your LAN, but treat the page as sensitive. Details: [ADR 0003](docs/adr/0003-admin-app-protected-by-cloudflare-access-only.md).
+The Admin app has **no login of its own**, apart from the Claude sign-in passphrase described in step 5. It shows the device MQTT password and can change settings, so if you publish it, put **Cloudflare Access** (or another identity-aware proxy) in front of it first. Point the tunnel at `http://<server-ip>:8080`. Do not publish the app without an access policy. The MQTT password only works inside your LAN, but treat the page as sensitive. Details: [ADR 0003](docs/adr/0003-admin-app-protected-by-cloudflare-access-only.md).
 
 ### Start on boot, update, back up
 
@@ -243,12 +270,15 @@ The containers use `restart: unless-stopped`, so they come back after a reboot.
 ```sh
 # Update to the newest published images
 git pull
+./scripts/setup.sh
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live pull
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live up -d mosquitto quota-server
 
 # Stop everything (state is kept)
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live --profile mock down
 ```
+
+`./scripts/setup.sh` prints a new Sign-in passphrase once on the first update after the web sign-in feature arrived, so save it then. On later runs it changes nothing else.
 
 Back up `deploy/state/` (provider logins, broker data, saved settings) to encrypted storage. Treat it like a password store.
 
@@ -294,7 +324,7 @@ After editing `deploy/.env`, use `up -d --force-recreate quota-server`. A plain 
 | MQTT | Authentication required, no anonymous access, per-user ACL. The device can read usage topics and write only its own status. |
 | Device storage | Wi-Fi and broker details are stored **unencrypted** in NVS. Someone holding the device can read them from flash. This is deliberate ([ADR 0002](docs/adr/0002-device-credentials-in-unencrypted-nvs.md)). |
 | Transport | MQTT is plain TCP on your LAN by default. Anyone who can sniff your LAN could read it. The server supports TLS (`MQTT_TLS`, `MQTT_CA_FILE`) but this repo does not generate certificates. |
-| Admin app | No login. Protect it with Cloudflare Access or keep it LAN-only. |
+| Admin app | No login, except Claude sign-in, which needs the separate Sign-in passphrase. Protect the app with Cloudflare Access or keep it LAN-only. |
 | Setup hotspot | WPA2 with a per-boot random 8-digit password that is shown only on the screen. |
 | Quota actions | Read-only. The project never redeems a banked reset, buys anything, or runs model inference. |
 
@@ -303,7 +333,7 @@ After editing `deploy/.env`, use `up -d --force-recreate quota-server`. A plain 
 | Symptom | Likely cause and fix |
 |---|---|
 | Card says **Off** | The provider is disabled. Enable it in Server settings (Claude is off by default). |
-| Card says **Sign in** | Login expired. Stop the server, run `./scripts/auth.sh <provider> login`, start it, press **Refresh now**. |
+| Card says **Sign in** | Login expired. For Claude, sign in on the Admin app's Claude page, or run `./scripts/auth.sh claude login` with no web sign-in active. For Codex, stop the server, run `./scripts/auth.sh codex login`, start it, press **Refresh now**. |
 | Card says **Stale** | The server has not refreshed recently. Check `docker compose ... logs quota-server`. |
 | **Rate limited** | The provider asked you to wait. Raise the refresh interval; the page shows the remaining wait. |
 | Device cannot reach the broker | Wrong host, port or password, or Wi-Fi client isolation on your router. Check `nc -z 192.168.1.50 1883` from another LAN device. |
