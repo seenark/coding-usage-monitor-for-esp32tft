@@ -18,6 +18,21 @@ RUN set -eu; \
     install -m 0755 "/tmp/codex-${target}" /usr/local/bin/codex; \
     rm -f /tmp/codex.tar.gz
 
+FROM downloads AS claude-download
+ARG TARGETARCH
+# Digests come from the official 2.1.337 manifest.json (native GNU/Linux).
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) platform=linux-x64; checksum=e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282 ;; \
+      arm64) platform=linux-arm64; checksum=1159d8c5981163c3c988f8f543f0314ae2decee19d9c97926bad203ce93fb5ca ;; \
+      *) exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location \
+      "https://downloads.claude.ai/claude-code-releases/2.1.337/${platform}/claude" \
+      --output /usr/local/bin/claude; \
+    printf '%s  %s\n' "$checksum" /usr/local/bin/claude | sha256sum --check --status; \
+    chmod 0755 /usr/local/bin/claude
+
 FROM rust:1.99.0-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
@@ -33,6 +48,7 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=downloads /usr/local/bin/codex /usr/local/bin/codex
+COPY --from=claude-download /usr/local/bin/claude /usr/local/bin/claude
 ENV HOME=/auth/home CODEX_HOME=/auth/codex CLAUDE_CONFIG_DIR=/auth/claude
 USER 1000:1000
 WORKDIR /tmp
@@ -42,26 +58,10 @@ COPY --from=build /build/target/release/quota-server /usr/local/bin/quota-server
 COPY --from=web /web/dist /app/web
 ENTRYPOINT ["/usr/local/bin/quota-server"]
 
-FROM downloads AS claude-download
-ARG TARGETARCH
-# Digests come from the official 2.1.293 manifest.json (native GNU/Linux).
-RUN set -eu; \
-    case "$TARGETARCH" in \
-      amd64) platform=linux-x64; checksum=8968405e26db478af44eabc4635ab5ca557057b702a54460a59c13e1b253e978 ;; \
-      arm64) platform=linux-arm64; checksum=a43629e888f0a7d96c5e8de62abf44852433a7ff2481574688db3e5b6399491f ;; \
-      *) exit 1 ;; \
-    esac; \
-    curl --fail --silent --show-error --location \
-      "https://downloads.claude.ai/claude-code-releases/2.1.293/${platform}/claude" \
-      --output /usr/local/bin/claude; \
-    printf '%s  %s\n' "$checksum" /usr/local/bin/claude | sha256sum --check --status; \
-    chmod 0755 /usr/local/bin/claude
-
 FROM runtime AS auth
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=claude-download /usr/local/bin/claude /usr/local/bin/claude
 COPY --chmod=0755 deploy/auth-entrypoint.sh /usr/local/bin/quota-auth
 COPY deploy/check-claude-status.py /usr/local/lib/check-claude-status.py
 USER 1000:1000

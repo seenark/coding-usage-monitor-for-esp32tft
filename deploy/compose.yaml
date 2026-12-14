@@ -37,6 +37,7 @@ x-server: &server
     DEVICE_SETUP_PORT: "${MQTT_HOST_PORT:-1883}"
     DEVICE_PASSWORD_FILE: /run/secrets/mqtt-device-password
     CACHE_DIR: /var/lib/quota-server
+    CLAUDE_SIGNIN_PASSPHRASE_FILE: /run/secrets/claude-signin/passphrase
     # Admin app: the container always listens on 8080; `ports` below picks the host side.
     ADMIN_LISTEN: 0.0.0.0:8080
     WEB_DIST_DIR: /app/web
@@ -46,6 +47,8 @@ x-server: &server
     - ${STATE_DIR:-./state}/cache:/var/lib/quota-server
     - ${STATE_DIR:-./state}/secrets/mqtt-server-password:/run/secrets/mqtt-server-password:ro
     - ${STATE_DIR:-./state}/secrets/mqtt-device-password:/run/secrets/mqtt-device-password:ro
+    # The directory, not the file: a missing passphrase must not turn into a Docker-made directory.
+    - ${STATE_DIR:-./state}/secrets/claude-signin:/run/secrets/claude-signin:ro
   # No auth in the app (docs/adr/0003): bind a loopback or private LAN address only.
   ports:
     - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${ADMIN_PORT:-8080}:8080"
@@ -93,6 +96,7 @@ services:
       - ${STATE_DIR:-./state}/mock-cache:/var/lib/quota-server
       - ${STATE_DIR:-./state}/secrets/mqtt-server-password:/run/secrets/mqtt-server-password:ro
       - ${STATE_DIR:-./state}/secrets/mqtt-device-password:/run/secrets/mqtt-device-password:ro
+      - ${STATE_DIR:-./state}/secrets/claude-signin:/run/secrets/claude-signin:ro
 
   auth:
     profiles: [auth]

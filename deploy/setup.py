@@ -121,15 +121,37 @@ def mqtt_password(path, uid, gid, kind):
     return value
 
 
+# 192 random bits as URL-safe text; the operator types or pastes it into the Admin app.
+SIGNIN_PASSPHRASE = (r"[A-Za-z0-9_-]{32}", lambda: secrets.token_urlsafe(24))
+
+
+def signin_passphrase(directory, uid, gid):
+    """Stage a new passphrase as `passphrase.new` until finish() confirms the whole run."""
+    _, generate = SIGNIN_PASSPHRASE
+    final, pending = directory / "passphrase", directory / "passphrase.new"
+    if pending.is_symlink():
+        raise ValueError("Runtime files must not be symlinks")
+    pending.unlink(missing_ok=True)
+    if final.exists() or final.is_symlink():
+        if final.is_symlink() or not final.is_file():
+            raise ValueError("The sign-in passphrase must be a regular file")
+        metadata = final.stat()
+        if metadata.st_uid != uid or metadata.st_gid != gid or metadata.st_mode & 0o777 != 0o600:
+            raise ValueError("The sign-in passphrase needs the configured owner/group and mode 0600")
+        return
+    atomic_write(pending, generate() + "\n", uid, gid)
+
+
 def prepare():
     state, uid, gid = settings()
-    for suffix in ("", "secrets", "broker", "cache", "mock-cache", "auth", "auth/home", "auth/codex", "auth/claude"):
+    for suffix in ("", "secrets", "secrets/claude-signin", "broker", "cache", "mock-cache", "auth", "auth/home", "auth/codex", "auth/claude"):
         secure_directory(state / suffix, uid, gid)
     secret_dir = state / "secrets"
     server = mqtt_password(secret_dir / "mqtt-server-password", uid, gid, SERVER_PASSWORD)
     device = mqtt_password(secret_dir / "mqtt-device-password", uid, gid, DEVICE_PASSWORD)
     atomic_write(secret_dir / "mosquitto-passwords.new", f"quota-server:{server}\nesp32:{device}\n", uid, gid)
     atomic_write(secret_dir / "subscriber-config", f"-u esp32\n-P {device}\n", uid, gid)
+    signin_passphrase(secret_dir / "claude-signin", uid, gid)
     config = state / "auth/codex/config.toml"
     if not config.exists():
         atomic_write(config, 'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n', uid, gid)
@@ -149,6 +171,18 @@ def finish():
     os.chown(source, uid, gid)
     source.chmod(0o600)
     os.replace(source, state / "secrets/mosquitto-passwords")
+    pending = state / "secrets/claude-signin/passphrase.new"
+    if pending.is_symlink() or (pending.exists() and not pending.is_file()):
+        raise ValueError("Runtime files must be regular files")
+    if pending.exists():
+        value = pending.read_text().strip()
+        if not re.fullmatch(SIGNIN_PASSPHRASE[0], value):
+            raise ValueError("Invalid staged sign-in passphrase")
+        os.chown(pending, uid, gid)
+        pending.chmod(0o600)
+        os.replace(pending, pending.with_name("passphrase"))
+        # The only place the passphrase is ever shown; reruns find the file and stay silent.
+        print(f"Claude sign-in passphrase (shown once, store it now): {value}")
 
 
 def abort():
@@ -157,6 +191,9 @@ def abort():
         source = state / "secrets/mosquitto-passwords.new"
         if source.is_file() and not source.is_symlink():
             source.unlink()
+        pending = state / "secrets/claude-signin/passphrase.new"
+        if pending.is_file() and not pending.is_symlink():
+            pending.unlink()
 
 
 if __name__ == "__main__":
