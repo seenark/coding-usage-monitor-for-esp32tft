@@ -1,0 +1,5 @@
+# Claude sign-in from the Admin app drives the official CLI behind its own passphrase
+
+The operator can complete Claude Provider sign-in from the Admin app. The server runs the unmodified `claude auth login`, shows the authorize URL, and passes the code the operator pastes to the CLI's stdin, so sign-in still ends in Anthropic's own flow and yields the same credentials the Claude collector already reads. We did not build our own OAuth client, use `claude setup-token` (inference-only scope cannot read usage), or scrape cookies. Anthropic's policy bars third-party apps from intermediating Claude.ai credentials; relaying a one-time code for the operator's own account on a private homelab is a gray area we accept.
+
+Because ADR 0003 leaves the Admin app without a login, this one endpoint requires a Sign-in passphrase read from a secret file and is disabled while none is configured. The Claude CLI ships in the `server` image and `scripts/auth.sh claude login` stays as a fallback; both write under the existing `CLAUDE_WRITER` lock or stop the server first.

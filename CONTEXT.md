@@ -71,3 +71,11 @@ _Avoid_: poll rate, backoff
 **Display layout**:
 One of the selectable arrangements in which the device shows usage. The operator chooses it in the Admin app.
 _Avoid_: theme, screen
+
+**Provider sign-in**:
+The one-time act of the operator authorizing the server to read one provider's usage with their own subscription account. For Claude it is done in the Admin app and ends when the provider's own login flow accepts the operator's code. It expires on a provider-set date and must then be repeated.
+_Avoid_: login (alone), auth, re-auth
+
+**Sign-in passphrase**:
+A secret, separate from Device setup values, that the operator must enter in the Admin app before starting a Provider sign-in.
+_Avoid_: admin password

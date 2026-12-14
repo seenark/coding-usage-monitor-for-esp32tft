@@ -39,3 +39,6 @@ deploy/.auth-lock/
 # Admin app (web/)
 web/node_modules/
 web/dist/
+
+# local deploy notes
+/deploy.md
