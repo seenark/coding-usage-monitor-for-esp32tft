@@ -24,3 +24,7 @@ Every change runs these stages in order, one stage at a time:
 The stage skills are user-invoked: a stage starts when the user (or chief-mate) sends `/skill:<name>`. When the next stage's skill is not loaded in your context, stop and ask the user to run `/skill:<name>`; the stage still runs.
 
 Advance to the next stage only after the current stage's completion condition holds. Skip or merge a stage only when the user explicitly says so for that change. A message from chief-mate that says "I agree" or "I approve" counts as the user's approval for that stage.
+
+## Deploy
+
+Deploy target, host paths, and update steps live in `deploy.md` at the repo root. It is git-ignored (local only); read it before any deploy.
