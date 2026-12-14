@@ -89,6 +89,9 @@ fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, ProviderError> {
     Ok(bytes)
 }
 
+/// Delay before a poll that was deferred (a sign-in owns the credentials) is tried again.
+const DEFER_MS: i64 = 5_000;
+
 enum Wait {
     Go,
     Disabled,
@@ -215,13 +218,21 @@ impl Scheduler {
         let mut attempts = 0u32;
         let mut retry_after = None;
         let mut manual_only = false;
+        let mut retry_at_ms = None;
         let mut anchor_ms = now_ms();
         let mut floor_ms = 0i64;
         let mut first = true;
         loop {
             if !first {
                 match self
-                    .wait(anchor_ms, floor_ms, attempts, retry_after, manual_only)
+                    .wait(
+                        anchor_ms,
+                        floor_ms,
+                        attempts,
+                        retry_after,
+                        manual_only,
+                        retry_at_ms,
+                    )
                     .await
                 {
                     Wait::Go => {}
@@ -278,6 +289,7 @@ impl Scheduler {
             anchor_ms = now_ms();
             match fetched {
                 Ok((snapshot, bytes)) => {
+                    retry_at_ms = None;
                     self.publish(&snapshot, bytes, true).await;
                     last = snapshot;
                     attempts = 0;
@@ -285,7 +297,13 @@ impl Scheduler {
                     manual_only = false;
                     floor_ms = 0;
                 }
+                Err(error) if error.deferred => {
+                    // Nothing is published: the last snapshot stays and the poll is retried shortly.
+                    manual_only = false;
+                    retry_at_ms = Some(anchor_ms + DEFER_MS);
+                }
                 Err(error) => {
+                    retry_at_ms = None;
                     let failed = last.failed(error.code, now);
                     if let Ok(bytes) = encode(&failed) {
                         self.publish(&failed, bytes, false).await;
@@ -322,13 +340,17 @@ impl Scheduler {
         attempts: u32,
         retry_after: Option<Duration>,
         manual_only: bool,
+        retry_at_ms: Option<i64>,
     ) -> Wait {
         loop {
             let settings = self.current();
             if !settings.provider(self.provider).enabled {
                 return Wait::Disabled;
             }
-            let target = (!manual_only).then(|| {
+            let target = (!manual_only || retry_at_ms.is_some()).then(|| {
+                if let Some(at) = retry_at_ms {
+                    return at.max(floor_ms);
+                }
                 let base = if attempts == 0 {
                     interval(&settings, self.provider)
                 } else {

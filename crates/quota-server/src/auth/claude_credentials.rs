@@ -5,17 +5,43 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use quota_core::ErrorCode;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::providers::ProviderError;
 
 // One account per server. Hold this lock across reading, HTTP refresh, and writing.
 // This also serializes separate collectors in the same process.
 pub(crate) static CLAUDE_WRITER: Mutex<()> = Mutex::const_new(());
+/// Number of web sign-ins that hold or are about to hold `CLAUDE_WRITER`; collectors skip the
+/// poll while it is above zero instead of queueing behind a session that can last minutes.
+pub(crate) static CLAUDE_SIGN_IN: AtomicUsize = AtomicUsize::new(0);
+
+/// Exclusive ownership of the Claude credentials for one sign-in session.
+pub(crate) struct SignInHold(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for SignInHold {
+    fn drop(&mut self) {
+        CLAUDE_SIGN_IN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `None` when a collector keeps the writer longer than `wait`.
+pub(crate) async fn hold_for_sign_in(wait: Duration) -> Option<SignInHold> {
+    CLAUDE_SIGN_IN.fetch_add(1, Ordering::SeqCst);
+    match tokio::time::timeout(wait, CLAUDE_WRITER.lock()).await {
+        Ok(guard) => Some(SignInHold(guard)),
+        Err(_) => {
+            CLAUDE_SIGN_IN.fetch_sub(1, Ordering::SeqCst);
+            None
+        }
+    }
+}
 const MAX_CREDENTIAL_BYTES: u64 = 65_536;
 
 pub(crate) struct Credentials {

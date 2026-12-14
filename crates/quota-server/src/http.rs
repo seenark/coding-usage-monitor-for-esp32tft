@@ -1,10 +1,12 @@
 //! Admin app backend: JSON API under `/api`, static files and SPA fallback for everything else.
-//! No CORS (same origin). No route except `/api/device-setup` returns a secret.
+//! No CORS (same origin). Only `/api/device-setup` and the Claude sign-in link return a secret;
+//! the sign-in routes other than status require the Sign-in passphrase.
 use crate::{
     config::DeviceSetupConfig,
     mqtt::Publisher,
     scheduler::Control,
     settings::{DeviceSettings, FieldErrors, ServerSettings, Store},
+    sign_in::{Refusal, SignIn},
 };
 use axum::{
     Json, Router,
@@ -39,6 +41,8 @@ pub struct AppState {
     pub codex: Arc<Control>,
     pub publisher: Publisher,
     pub device_setup: Option<DeviceSetupConfig>,
+    /// `None` when sign-in is not offered (mock mode): every sign-in route then answers 404.
+    pub sign_in: Option<Arc<SignIn>>,
     pub web_dist_dir: PathBuf,
 }
 impl AppState {
@@ -98,6 +102,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/refresh/{provider}", post(refresh))
         .route("/device", get(get_device).put(put_device))
         .route("/device-setup", get(device_setup))
+        .route("/claude-sign-in", get(sign_in_status))
+        .route("/claude-sign-in/start", post(sign_in_start))
+        .route("/claude-sign-in/code", post(sign_in_code))
+        .route("/claude-sign-in/cancel", post(sign_in_cancel))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
             error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
@@ -293,4 +301,99 @@ async fn device_setup(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
         "password": password,
         "tls": false,
     })))
+}
+
+fn sign_in_service(state: &AppState) -> Result<&Arc<SignIn>, Refusal> {
+    state.sign_in.as_ref().ok_or(Refusal::Unavailable)
+}
+
+fn refusal(refusal: Refusal) -> Response {
+    let (status, code) = match refusal {
+        Refusal::Unavailable => (StatusCode::NOT_FOUND, "unavailable"),
+        Refusal::BadPassphrase => (StatusCode::UNAUTHORIZED, "bad_passphrase"),
+        Refusal::Busy => (StatusCode::CONFLICT, "busy"),
+        Refusal::NoSession => (StatusCode::CONFLICT, "no_session"),
+        Refusal::Invalid => (StatusCode::BAD_REQUEST, "invalid"),
+        Refusal::LinkTimeout => (StatusCode::BAD_GATEWAY, "link_timeout"),
+        Refusal::StartFailed => (StatusCode::BAD_GATEWAY, "failed"),
+        Refusal::Rejected(failure) => (StatusCode::UNPROCESSABLE_ENTITY, failure.code()),
+        Refusal::RateLimited(seconds) => {
+            let mut response = ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": "rate_limited", "retry_after_seconds": seconds}),
+            )
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            return response;
+        }
+    };
+    error(status, code).into_response()
+}
+
+fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str, Refusal> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .ok_or(Refusal::Invalid)
+}
+
+async fn sign_in_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let view = match &state.sign_in {
+        Some(sign_in) => sign_in.view().await,
+        None => {
+            return Json(json!({
+                "available": false,
+                "state": "idle",
+                "failure": null,
+                "login_ends_at": null,
+                "renewal_due": false,
+            }));
+        }
+    };
+    Json(json!({
+        "available": view.available,
+        "state": view.state,
+        "failure": view.failure.map(|failure| failure.code()),
+        "login_ends_at": view.login_ends_at,
+        "renewal_due": view.renewal_due,
+    }))
+}
+
+async fn sign_in_start(
+    State(state): State<Arc<AppState>>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, Response> {
+    let sign_in = sign_in_service(&state).map_err(refusal)?;
+    let passphrase = field(&body, "passphrase").map_err(refusal)?;
+    let url = sign_in.start(passphrase).await.map_err(refusal)?;
+    Ok(Json(json!({"url": url})))
+}
+
+async fn sign_in_code(
+    State(state): State<Arc<AppState>>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, Response> {
+    let sign_in = sign_in_service(&state).map_err(refusal)?;
+    let (passphrase, code) = (
+        field(&body, "passphrase").map_err(refusal)?,
+        field(&body, "code").map_err(refusal)?,
+    );
+    let ends = sign_in
+        .submit_code(passphrase, code)
+        .await
+        .map_err(refusal)?;
+    Ok(Json(json!({"state": "succeeded", "login_ends_at": ends})))
+}
+
+async fn sign_in_cancel(
+    State(state): State<Arc<AppState>>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, Response> {
+    let sign_in = sign_in_service(&state).map_err(refusal)?;
+    sign_in
+        .cancel(field(&body, "passphrase").map_err(refusal)?)
+        .await
+        .map_err(refusal)?;
+    Ok(Json(json!({"state": "idle"})))
 }

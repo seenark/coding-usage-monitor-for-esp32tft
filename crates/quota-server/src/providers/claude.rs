@@ -4,7 +4,9 @@
 //! Only weekly model limits have a documented mapping. Extra usage is not part
 //! of the snapshot contract; absent monetary values are never synthesized.
 
-use std::{borrow::Cow, collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    borrow::Cow, collections::BTreeMap, path::PathBuf, sync::atomic::Ordering, time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use quota_core::{DataSource, ErrorCode, MAX_WINDOWS, Provider, ProviderState, Snapshot, Window};
@@ -17,7 +19,7 @@ use serde_json::Value;
 use tokio::sync::MutexGuard;
 
 use crate::{
-    auth::claude_credentials::{CLAUDE_WRITER, Credentials},
+    auth::claude_credentials::{CLAUDE_SIGN_IN, CLAUDE_WRITER, Credentials},
     providers::{Collector, ProviderError},
 };
 
@@ -51,6 +53,14 @@ impl ClaudeCollector {
             usage_url: Cow::Borrowed(USAGE_URL),
             refresh_url: Cow::Borrowed(REFRESH_URL),
         })
+    }
+
+    /// Points the collector at another upstream. Only integration tests use this.
+    #[doc(hidden)]
+    pub fn with_endpoints(mut self, usage_url: String, refresh_url: String) -> Self {
+        self.usage_url = Cow::Owned(usage_url);
+        self.refresh_url = Cow::Owned(refresh_url);
+        self
     }
 
     async fn usage(&self, credentials: &Credentials) -> Result<Response, ProviderError> {
@@ -131,7 +141,16 @@ impl ClaudeCollector {
     }
 
     async fn fetch_inner(&self) -> Result<Snapshot, ProviderError> {
-        let guard = CLAUDE_WRITER.lock().await;
+        // Polling instead of queueing: a sign-in session may hold the writer for minutes.
+        let guard = loop {
+            if CLAUDE_SIGN_IN.load(Ordering::SeqCst) > 0 {
+                return Err(ProviderError::deferred());
+            }
+            match CLAUDE_WRITER.try_lock() {
+                Ok(guard) => break guard,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
         let config_dir = self.config_dir.clone();
         let credentials = tokio::task::spawn_blocking(move || Credentials::load(&config_dir))
             .await

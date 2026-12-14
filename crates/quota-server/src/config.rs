@@ -7,6 +7,8 @@ pub struct Config {
     pub codex_binary: PathBuf,
     pub codex_home: PathBuf,
     pub claude_config_dir: PathBuf,
+    pub claude_binary: PathBuf,
+    pub claude_signin_passphrase_file: PathBuf,
     /// Environment/default Server settings; `settings.json` in `cache_dir` overrides them.
     pub defaults: ServerSettings,
     pub cache_dir: PathBuf,
@@ -151,6 +153,13 @@ impl Config {
             codex_binary: env.string("CODEX_BINARY", "codex").into(),
             codex_home: env.string("CODEX_HOME", "/run/auth/codex").into(),
             claude_config_dir: env.string("CLAUDE_CONFIG_DIR", "/run/auth/claude").into(),
+            claude_binary: env.string("CLAUDE_BINARY", "claude").into(),
+            claude_signin_passphrase_file: env
+                .string(
+                    "CLAUDE_SIGNIN_PASSPHRASE_FILE",
+                    "/run/secrets/claude-signin/passphrase",
+                )
+                .into(),
             defaults,
             cache_dir: env.string("CACHE_DIR", "/var/lib/quota-server").into(),
             mqtt: MqttConfig {
@@ -193,6 +202,11 @@ mod tests {
         assert_eq!(settings.providers.claude.refresh_interval_seconds, 600);
         assert_eq!(settings.providers.codex.refresh_interval_seconds, 300);
         assert!(!settings.providers.claude.enabled && settings.providers.codex.enabled);
+        assert_eq!(config.claude_binary, PathBuf::from("claude"));
+        assert_eq!(
+            config.claude_signin_passphrase_file,
+            PathBuf::from("/run/secrets/claude-signin/passphrase")
+        );
         assert!(config.admin.device_setup.is_none());
         assert_eq!(config.admin.listen.to_string(), "127.0.0.1:8080");
     }
@@ -205,8 +219,15 @@ mod tests {
             ("CODEX_ENABLED", "false"),
             ("DEVICE_SETUP_HOST", "192.168.1.112"),
             ("DEVICE_SETUP_PORT", "1884"),
+            ("CLAUDE_BINARY", "/opt/claude"),
+            ("CLAUDE_SIGNIN_PASSPHRASE_FILE", "/tmp/pass"),
         ])
         .unwrap();
+        assert_eq!(config.claude_binary, PathBuf::from("/opt/claude"));
+        assert_eq!(
+            config.claude_signin_passphrase_file,
+            PathBuf::from("/tmp/pass")
+        );
         let settings = config.defaults;
         assert_eq!(settings.providers.claude.refresh_interval_seconds, 900);
         assert_eq!(settings.providers.codex.refresh_interval_seconds, 60);
