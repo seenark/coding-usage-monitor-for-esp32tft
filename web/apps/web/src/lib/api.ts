@@ -1,5 +1,13 @@
 // Typed client for the quota-server Admin API. Same-origin, JSON only.
 
+import {
+  parseCancelResponse,
+  parseCodeResponse,
+  parseSignInStatus,
+  parseStartResponse,
+  type CodeResult,
+} from "./claude-sign-in";
+
 export type ProviderId = "claude" | "codex";
 export const PROVIDERS: readonly ProviderId[] = ["claude", "codex"];
 
@@ -156,4 +164,24 @@ export const api = {
   device: () => request<DeviceConfig>("GET", "/api/device"),
   saveDevice: (value: DeviceConfig) => request<unknown>("PUT", "/api/device", value),
   deviceSetup: () => request<DeviceSetup>("GET", "/api/device-setup"),
+  claudeSignIn: {
+    status: () => parsed(request<unknown>("GET", SIGN_IN), parseSignInStatus),
+    // The passphrase and code travel only in the JSON body, never in a URL.
+    start: (passphrase: string) =>
+      parsed(request<unknown>("POST", `${SIGN_IN}/start`, { passphrase }), parseStartResponse),
+    submitCode: (passphrase: string, code: string): Promise<CodeResult> =>
+      parsed(request<unknown>("POST", `${SIGN_IN}/code`, { passphrase, code }), parseCodeResponse),
+    cancel: (passphrase: string) =>
+      parsed(request<unknown>("POST", `${SIGN_IN}/cancel`, { passphrase }), (json) =>
+        parseCancelResponse(json) ? true : null,
+      ),
+  },
 };
+
+const SIGN_IN = "/api/claude-sign-in";
+
+async function parsed<T>(pending: Promise<unknown>, parse: (json: unknown) => T | null): Promise<T> {
+  const value = parse(await pending);
+  if (value === null) throw new ApiError(200, "invalid_response");
+  return value;
+}

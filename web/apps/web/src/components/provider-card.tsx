@@ -6,7 +6,9 @@ import { Meter, TONE_TEXT } from "@/components/meter";
 import { Panel } from "@/components/page";
 import { providerName, RefreshButton } from "@/components/refresh-button";
 import { StatusPill } from "@/components/status-pill";
+import { useClaudeSignIn } from "@/hooks/use-claude-sign-in";
 import type { BankedResets, ProviderId, ProviderStatus } from "@/lib/api";
+import { cardPrompt } from "@/lib/claude-sign-in";
 import { health, overviewWindows, percentLeft, resetLine, updatedLine } from "@/lib/format";
 import { derivePill, isLastKnown, problemText } from "@/lib/status";
 
@@ -30,9 +32,12 @@ export function ProviderCard({
 }) {
   const name = providerName(id);
   const snapshot = provider?.snapshot ?? null;
-  const pill = derivePill(provider, { reachable, serverMock, now });
+  const { server } = useClaudeSignIn();
+  const signIn = id === "claude" ? cardPrompt(server, snapshot?.state) : null;
+  const derived = derivePill(provider, { reachable, serverMock, now });
+  const pill = signIn?.signingIn ? { label: "Signing in", tone: "warn" as const } : derived;
   const problem = provider ? problemText(provider, name) : null;
-  const off = pill.label === "Off";
+  const off = derived.label === "Off";
   const windows = snapshot && !off ? overviewWindows(snapshot.windows) : [];
 
   return (
@@ -49,7 +54,17 @@ export function ProviderCard({
         <p className={cn("text-sm", pill.tone === "bad" ? "text-bad" : "text-warn")}>{problem}</p>
       )}
 
-      {windows.length > 0 && isLastKnown(pill) && (
+      {signIn?.prompt && !signIn.signingIn && (
+        <Link
+          to="/claude"
+          className="flex min-h-11 items-center justify-between gap-2 rounded-lg border border-warn/40 px-3 text-sm font-medium text-warn hover:bg-muted"
+        >
+          {signIn.prompt === "reauth" ? "Sign in to Claude" : "Login ends soon. Sign in again"}
+          <ChevronRight className="size-4" aria-hidden />
+        </Link>
+      )}
+
+      {windows.length > 0 && isLastKnown(derived) && (
         <p className="text-sm text-muted-foreground">Showing last-known usage.</p>
       )}
 

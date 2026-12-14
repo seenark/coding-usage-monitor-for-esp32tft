@@ -1,5 +1,6 @@
 import { cn } from "@web/ui/lib/utils";
 
+import { ClaudeSignInPanel } from "@/components/claude-sign-in-panel";
 import { CopyButton } from "@/components/copy-button";
 import { Meter, TONE_TEXT } from "@/components/meter";
 import { PageHeader, Panel } from "@/components/page";
@@ -61,7 +62,11 @@ export function ProviderPage({ id }: { id: ProviderId }) {
           </Panel>
         )}
 
-        {needsLogin(snapshot) && <LoginHelp id={id} name={name} />}
+        {id === "claude" ? (
+          <ClaudeSignInPanel />
+        ) : (
+          needsLogin(snapshot) && <LoginHelp id={id} name={name} />
+        )}
 
         {windows.length > 0 && isLastKnown(pill) && (
           <p className="text-sm text-muted-foreground">Showing last-known usage, not a fresh reading.</p>
