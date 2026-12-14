@@ -1,4 +1,6 @@
 """Offline checks use only newly generated synthetic files in a temporary directory."""
+import io
+from contextlib import redirect_stdout
 import importlib.util
 import os
 from pathlib import Path
@@ -105,6 +107,42 @@ class SecureSetupTest(unittest.TestCase):
             setup.finish()
         setup.abort()
         self.assertFalse((self.root / "state/secrets/mosquitto-passwords.new").exists())
+
+    def test_signin_passphrase_printed_once_after_finish_and_kept_on_rerun(self):
+        state = self.root / "state"
+        directory, final = state / "secrets/claude-signin", state / "secrets/claude-signin/passphrase"
+        setup.prepare()
+        self.assertFalse(final.exists())
+        (state / "secrets/mosquitto-passwords.new").write_text("quota-server:$7$synthetic\nesp32:$7$synthetic\n")
+        with redirect_stdout(io.StringIO()) as shown:
+            setup.finish()
+        value = final.read_text().strip()
+        self.assertRegex(value, r"^[A-Za-z0-9_-]{32}$")
+        self.assertEqual(shown.getvalue().count(value), 1)
+        self.assertEqual((directory.stat().st_mode & 0o777, final.stat().st_mode & 0o777), (0o700, 0o600))
+        self.assertEqual((final.stat().st_uid, final.stat().st_gid, directory.stat().st_uid), (self.uid, self.gid, self.uid))
+        self.assertEqual(list(directory.iterdir()), [final])
+        self.assertNotIn(value, self.environment.read_text())
+        # Rerun: file untouched, nothing shown.
+        setup.prepare()
+        (state / "secrets/mosquitto-passwords.new").write_text("quota-server:$7$synthetic\nesp32:$7$synthetic\n")
+        with redirect_stdout(io.StringIO()) as again:
+            setup.finish()
+        self.assertEqual(final.read_text().strip(), value)
+        self.assertEqual(again.getvalue(), "")
+
+    def test_abort_leaves_no_signin_passphrase_and_prints_nothing(self):
+        setup.prepare()
+        with redirect_stdout(io.StringIO()) as shown:
+            setup.abort()
+        self.assertEqual(shown.getvalue(), "")
+        self.assertEqual(list((self.root / "state/secrets/claude-signin").iterdir()), [])
+        # A rerun after the abort still creates and shows a passphrase.
+        setup.prepare()
+        (self.root / "state/secrets/mosquitto-passwords.new").write_text("quota-server:$7$synthetic\nesp32:$7$synthetic\n")
+        with redirect_stdout(io.StringIO()) as shown:
+            setup.finish()
+        self.assertIn((self.root / "state/secrets/claude-signin/passphrase").read_text().strip(), shown.getvalue())
 
     def test_claude_subscription_status_rejects_other_auth_methods(self):
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/synthetic/claude"}):
