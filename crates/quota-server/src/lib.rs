@@ -1,9 +1,11 @@
 pub mod auth;
 pub mod cache;
+pub mod codex_sign_in;
 pub mod config;
 pub mod http;
 pub mod mock;
 pub mod mqtt;
+pub mod passphrase;
 pub mod providers;
 pub mod scheduler;
 pub mod settings;

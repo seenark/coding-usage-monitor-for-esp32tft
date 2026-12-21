@@ -214,9 +214,11 @@ async fn bounds_frames_notifications_and_failure_envelopes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn deadline_kills_hung_child_and_restarts_after_backoff() {
+    // The deadline covers process start-up, so it must leave a loaded machine time to launch the
+    // fake and write its launch record before the hang is cut off.
     let (home, mut collector) = collector(
         json!({"responses": [simple_response()], "mode": "timeout", "failOnce": true}),
-        Duration::from_millis(500),
+        Duration::from_secs(3),
     );
     let failure = collector.fetch().await.unwrap_err();
     assert_eq!(failure.code, ErrorCode::Timeout);

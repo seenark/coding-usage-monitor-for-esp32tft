@@ -3,6 +3,7 @@
 //! logs and error values; only coarse state names and error codes are logged.
 use crate::{
     auth::claude_credentials::{CLAUDE_WRITER, Credentials, SignInHold, hold_for_sign_in},
+    passphrase::{Denied, PassphraseGuard},
     scheduler::Control,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
@@ -22,7 +23,6 @@ use tokio::{
 };
 
 const LINK_MARKER: &[u8] = b"https://claude.ai/oauth/authorize";
-const WRONG_PASSPHRASES_BEFORE_LOCKOUT: u32 = 5;
 const RENEWAL_WINDOW_DAYS: i64 = 10;
 const MAX_CODE_CHARS: usize = 512;
 const MAX_STATUS_BYTES: usize = 65_536;
@@ -38,8 +38,6 @@ pub struct Timings {
     pub status_wait: Duration,
     /// Minimum age of the cached login end date before a status request refreshes it.
     pub status_ttl: Duration,
-    pub lockout_base: Duration,
-    pub lockout_max: Duration,
 }
 impl Default for Timings {
     fn default() -> Self {
@@ -50,8 +48,6 @@ impl Default for Timings {
             code_wait: Duration::from_secs(90),
             status_wait: Duration::from_secs(15),
             status_ttl: Duration::from_secs(15 * 60),
-            lockout_base: Duration::from_secs(60),
-            lockout_max: Duration::from_secs(3600),
         }
     }
 }
@@ -59,7 +55,6 @@ impl Default for Timings {
 pub struct SignInConfig {
     pub binary: PathBuf,
     pub config_dir: PathBuf,
-    pub passphrase_file: PathBuf,
     pub timings: Timings,
 }
 
@@ -100,6 +95,17 @@ pub enum Refusal {
     StartFailed,
     /// Code step: the session is over with this failure.
     Rejected(Failure),
+    /// Codex start: device-code login is switched off for the account or workspace.
+    NotEnabled,
+}
+impl From<Denied> for Refusal {
+    fn from(denied: Denied) -> Self {
+        match denied {
+            Denied::Unavailable => Self::Unavailable,
+            Denied::BadPassphrase => Self::BadPassphrase,
+            Denied::RateLimited(seconds) => Self::RateLimited(seconds),
+        }
+    }
 }
 
 /// A running `claude auth login`, owned by exactly one phase at a time.
@@ -171,17 +177,9 @@ impl Phase {
     }
 }
 
-#[derive(Default)]
-struct Limiter {
-    wrong: u32,
-    lockouts: u32,
-    locked_until: Option<Instant>,
-}
-
 struct Inner {
     phase: Phase,
     generation: u64,
-    limiter: Limiter,
     login_ends_at: Option<DateTime<Utc>>,
     ends_checked: Option<Instant>,
 }
@@ -197,18 +195,23 @@ pub struct View {
 pub struct SignIn {
     config: SignInConfig,
     claude: Arc<Control>,
+    guard: Arc<PassphraseGuard>,
     inner: Mutex<Inner>,
 }
 
 impl SignIn {
-    pub fn new(config: SignInConfig, claude: Arc<Control>) -> Arc<Self> {
+    pub fn new(
+        config: SignInConfig,
+        claude: Arc<Control>,
+        guard: Arc<PassphraseGuard>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             claude,
+            guard,
             inner: Mutex::new(Inner {
                 phase: Phase::Idle,
                 generation: 0,
-                limiter: Limiter::default(),
                 login_ends_at: None,
                 ends_checked: None,
             }),
@@ -219,16 +222,8 @@ impl SignIn {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn passphrase(&self) -> Option<String> {
-        let text = tokio::fs::read_to_string(&self.config.passphrase_file)
-            .await
-            .ok()?;
-        let text = text.trim_end_matches(['\n', '\r']);
-        (!text.is_empty()).then(|| text.to_owned())
-    }
-
     pub async fn view(&self) -> View {
-        let available = self.passphrase().await.is_some();
+        let available = self.guard.available().await;
         self.refresh_login_end().await;
         let inner = self.inner();
         let ends = inner.login_ends_at;
@@ -245,38 +240,8 @@ impl SignIn {
         }
     }
 
-    /// Order: unavailable, lockout, constant-time compare.
     async fn authenticate(&self, given: &str) -> Result<(), Refusal> {
-        let expected = self.passphrase().await.ok_or(Refusal::Unavailable)?;
-        let timings = &self.config.timings;
-        let mut inner = self.inner();
-        let limiter = &mut inner.limiter;
-        if let Some(until) = limiter.locked_until {
-            let now = Instant::now();
-            if until > now {
-                let remaining = until - now;
-                return Err(Refusal::RateLimited(
-                    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
-                ));
-            }
-            limiter.locked_until = None;
-        }
-        if constant_time_eq(expected.as_bytes(), given.as_bytes()) {
-            *limiter = Limiter::default();
-            return Ok(());
-        }
-        limiter.wrong += 1;
-        if limiter.wrong >= WRONG_PASSPHRASES_BEFORE_LOCKOUT {
-            let delay = timings
-                .lockout_base
-                .saturating_mul(1u32 << limiter.lockouts.min(16))
-                .min(timings.lockout_max);
-            limiter.locked_until = Some(Instant::now() + delay);
-            limiter.lockouts += 1;
-            limiter.wrong = 0;
-            tracing::warn!("Claude sign-in locked after repeated wrong passphrases");
-        }
-        Err(Refusal::BadPassphrase)
+        Ok(self.guard.authenticate(given).await?)
     }
 
     fn set(&self, generation: u64, phase: Phase) {
@@ -493,8 +458,8 @@ impl SignIn {
                 }
                 self.set(generation, Phase::Succeeded);
                 drop(hold);
-                // Refused only during a Retry-After floor, which the scheduler honours anyway.
-                let _ = self.claude.request_refresh();
+                // New credentials: clear any error backoff and fetch now.
+                self.claude.credentials_changed();
                 Ok(ends.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)))
             }
             Err(failure) => {
@@ -591,16 +556,6 @@ impl SignIn {
         }
         command
     }
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut difference = left.len() ^ right.len();
-    for index in 0..left.len().max(right.len()) {
-        difference |= usize::from(
-            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0),
-        );
-    }
-    std::hint::black_box(difference) == 0
 }
 
 /// Forwards bytes as they arrive: the code prompt has no trailing newline.

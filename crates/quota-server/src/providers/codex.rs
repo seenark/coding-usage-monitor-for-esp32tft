@@ -2,7 +2,9 @@
 //! e974aad3b1a8f144273e882c614aefe69eaef615 (2026-10-08),
 //! codex-rs/app-server-protocol/src/protocol/v2/account.rs and schema/json/v1/InitializeParams.json.
 //! Transport: https://learn.chatgpt.com/docs/app-server (JSONL without a jsonrpc header).
-//! Only initialize, initialized, account/read, and account/rateLimits/read are sent.
+//! Only initialize, initialized, account/read, and account/rateLimits/read are sent by the collector.
+//! The Admin app's Codex sign-in session (`crate::codex_sign_in`) adds account/login/start
+//! (device-code variant only), account/login/cancel and account/read, on its own App Server.
 //! Authentication and refresh belong to the isolated, file-authenticated Codex child.
 //! The pinned CLI's internal remote-control opt-out disables persisted remote enrollment.
 //! No socket transport, shared daemon command, or external-auth callback is used.
@@ -17,54 +19,39 @@ use quota_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{Instant, timeout};
 
 const MAX_FRAME_BYTES: usize = 128 * 1024;
 const MAX_SKIPPED_MESSAGES: usize = 128;
 const MAX_RESTART_BACKOFF_SECONDS: u64 = 60;
 
-pub struct CodexCollector {
-    program: PathBuf,
-    home: PathBuf,
-    timeout: Duration,
-    session: Option<Session>,
-    next_id: u64,
-    failures: u32,
-    retry_at: Option<Instant>,
-    last_error: ErrorCode,
-}
-
-struct Session {
+/// One `codex app-server` child speaking JSONL on stdio. Shared by the collector and the
+/// sign-in session so both use the same command line, environment and framing.
+pub(crate) struct AppServer {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     frame: Vec<u8>,
     initialized: bool,
+    /// Request ids stay unique across one collector's restarts of the child.
+    pub(crate) next_id: u64,
 }
 
-impl CodexCollector {
-    pub fn new(program: PathBuf, home: PathBuf, timeout: Duration) -> Self {
-        Self {
-            program,
-            home,
-            timeout,
-            session: None,
-            next_id: 1,
-            failures: 0,
-            retry_at: None,
-            last_error: ErrorCode::ProcessUnavailable,
-        }
-    }
-
-    fn spawn(&self) -> Result<Session, ProviderError> {
-        let sqlite_home = serde_json::to_string(&self.home)
+impl AppServer {
+    pub(crate) fn spawn(program: &Path, home: &Path) -> Result<Self, ProviderError> {
+        let sqlite_home = serde_json::to_string(home)
             .map_err(|_| ProviderError::new(ErrorCode::ProcessUnavailable))?;
-        let mut child = Command::new(&self.program)
+        let mut child = Command::new(program)
             .args([
                 "app-server",
                 "--listen",
@@ -75,12 +62,12 @@ impl CodexCollector {
                 "forced_login_method=\"chatgpt\"",
             ])
             .args(["-c", &format!("sqlite_home={sqlite_home}")])
-            .env("CODEX_HOME", &self.home)
-            .env("CODEX_SQLITE_HOME", &self.home)
+            .env("CODEX_HOME", home)
+            .env("CODEX_SQLITE_HOME", home)
             .env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1")
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
-            .current_dir(&self.home)
+            .current_dir(home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Upstream errors and stderr may contain account or credential material.
@@ -96,118 +83,54 @@ impl CodexCollector {
             .stdout
             .take()
             .ok_or_else(|| ProviderError::new(ErrorCode::ProcessUnavailable))?;
-        Ok(Session {
+        Ok(Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
             frame: Vec::with_capacity(4096),
             initialized: false,
+            next_id: 1,
         })
     }
 
-    async fn poll(session: &mut Session, next_id: &mut u64) -> Result<Snapshot, ProviderError> {
-        if !session.initialized {
-            let initialization = session
-                .request(
-                    next_id,
-                    "initialize",
-                    json!({
-                        "clientInfo": {
-                            "name": "ai_quota_monitor",
-                            "title": "AI Quota Monitor",
-                            "version": env!("CARGO_PKG_VERSION")
-                        },
-                        "capabilities": {"experimentalApi": false}
-                    }),
-                )
-                .await?;
-            if initialization
-                .get("userAgent")
-                .and_then(Value::as_str)
-                .is_none()
-            {
-                return Err(invalid_response());
-            }
-            session
-                .send(&json!({"method": "initialized", "params": {}}))
-                .await?;
-            session.initialized = true;
+    /// initialize + initialized, once per child.
+    pub(crate) async fn initialize(&mut self) -> Result<(), ProviderError> {
+        if self.initialized {
+            return Ok(());
         }
-        // Ask Codex to perform its managed refresh. No token ever crosses this interface.
-        let account = session
-            .request(next_id, "account/read", json!({"refreshToken": true}))
-            .await?;
-        match account.get("account") {
-            Some(Value::Null) => return Err(ProviderError::new(ErrorCode::Unauthenticated)),
-            Some(account) if account.get("type").and_then(Value::as_str) == Some("chatgpt") => {}
-            Some(account) if account.is_object() => {
-                return Err(ProviderError::new(ErrorCode::Unsupported));
-            }
-            _ => return Err(invalid_response()),
-        }
-        let response = session
-            .request(
-                next_id,
-                "account/rateLimits/read",
-                json!({"supportsLunaReserve": false, "excludeResetCreditDetails": false}),
+        let initialization = self
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "ai_quota_monitor",
+                        "title": "AI Quota Monitor",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {"experimentalApi": false}
+                }),
             )
             .await?;
-        normalize(response)
-    }
-
-    fn fail(&mut self, code: ErrorCode) -> ProviderError {
-        self.failures = self.failures.saturating_add(1);
-        let seconds =
-            (1_u64 << self.failures.saturating_sub(1).min(6)).min(MAX_RESTART_BACKOFF_SECONDS);
-        let delay = Duration::from_secs(seconds);
-        self.last_error = code;
-        self.retry_at = Some(Instant::now() + delay);
-        ProviderError::with_retry_after(code, delay)
-    }
-}
-
-impl Collector for CodexCollector {
-    async fn fetch(&mut self) -> Result<Snapshot, ProviderError> {
-        if let Some(retry_at) = self.retry_at {
-            let remaining = retry_at.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                return Err(ProviderError::with_retry_after(self.last_error, remaining));
-            }
+        if initialization
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(invalid_response());
         }
-        // Keep the child local while awaiting: cancelling this future kills it, rather than
-        // retaining an interrupted request that could poison the next poll.
-        let mut session = match self.session.take() {
-            Some(session) => session,
-            None => match self.spawn() {
-                Ok(session) => session,
-                Err(error) => return Err(self.fail(error.code)),
-            },
-        };
-        let result = timeout(self.timeout, Self::poll(&mut session, &mut self.next_id)).await;
-        match result {
-            Ok(Ok(snapshot)) => {
-                self.failures = 0;
-                self.retry_at = None;
-                self.session = Some(session);
-                Ok(snapshot)
-            }
-            result => {
-                let code = match result {
-                    Ok(Err(error)) => error.code,
-                    Err(_) => ErrorCode::Timeout,
-                    Ok(Ok(_)) => unreachable!(),
-                };
-                // Kill before waiting; a broken child must not survive a timeout or framing error.
-                let _ = session.child.start_kill();
-                let _ = timeout(Duration::from_secs(1), session.child.wait()).await;
-                Err(self.fail(code))
-            }
-        }
+        self.send(&json!({"method": "initialized", "params": {}}))
+            .await?;
+        self.initialized = true;
+        Ok(())
     }
-}
 
-impl Session {
-    async fn send(&mut self, message: &Value) -> Result<(), ProviderError> {
+    /// Kills the child and waits briefly; a broken child must not survive.
+    pub(crate) async fn kill(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
+    }
+
+    pub(crate) async fn send(&mut self, message: &Value) -> Result<(), ProviderError> {
         let mut bytes = serde_json::to_vec(message).map_err(|_| invalid_response())?;
         bytes.push(b'\n');
         self.stdin
@@ -220,16 +143,33 @@ impl Session {
             .map_err(|_| ProviderError::new(ErrorCode::ProcessUnavailable))
     }
 
-    async fn request(
+    /// `request` with a JSON-RPC error mapped to a provider error.
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, ProviderError> {
+        self.request(method, params)
+            .await?
+            .map_err(|error| rpc_error(method, &error))
+    }
+
+    /// Sends a request without reading its answer and returns its ID.
+    pub(crate) async fn send_request(
         &mut self,
-        next_id: &mut u64,
         method: &str,
         params: Value,
-    ) -> Result<Value, ProviderError> {
-        let id = *next_id;
-        *next_id = id.checked_add(1).ok_or_else(invalid_response)?;
+    ) -> Result<u64, ProviderError> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or_else(invalid_response)?;
         self.send(&json!({"id": id, "method": method, "params": params}))
             .await?;
+        Ok(id)
+    }
+
+    /// Outer error: transport or protocol failure. Inner error: the JSON-RPC error object.
+    pub(crate) async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, Value>, ProviderError> {
+        let id = self.send_request(method, params).await?;
         for _ in 0..=MAX_SKIPPED_MESSAGES {
             let mut response = self.read_frame().await?;
             if !response.is_object() {
@@ -253,15 +193,15 @@ impl Session {
                 return Err(invalid_response());
             }
             if has_error {
-                return Err(rpc_error(method, &response["error"]));
+                return Ok(Err(response["error"].take()));
             }
-            return Ok(response["result"].take());
+            return Ok(Ok(response["result"].take()));
         }
         Err(invalid_response())
     }
 
-    async fn read_frame(&mut self) -> Result<Value, ProviderError> {
-        self.frame.clear();
+    /// Cancel-safe: a partly read frame stays buffered until its newline arrives.
+    pub(crate) async fn read_frame(&mut self) -> Result<Value, ProviderError> {
         loop {
             let available = self
                 .stdout
@@ -280,7 +220,197 @@ impl Session {
             self.frame.extend_from_slice(&available[..count]);
             self.stdout.consume(count);
             if newline.is_some() {
-                return serde_json::from_slice(&self.frame).map_err(|_| invalid_response());
+                let parsed = serde_json::from_slice(&self.frame).map_err(|_| invalid_response());
+                self.frame.clear();
+                return parsed;
+            }
+        }
+    }
+}
+
+/// Who may use the Codex credentials' App Server. The collector keeps its idle App Server in
+/// `slot` and polls while holding it; a sign-in session holds the slot (and so the credentials)
+/// for its whole life. One gate per server.
+pub struct CodexGate {
+    holds: AtomicUsize,
+    /// Bumped whenever a session ends, so the collector forgets backoff from before it.
+    epoch: AtomicU64,
+    slot: Arc<Mutex<Option<AppServer>>>,
+}
+
+/// Exclusive ownership of the Codex App Server slot for one sign-in session.
+pub(crate) struct CodexHold {
+    gate: Arc<CodexGate>,
+    slot: Option<OwnedMutexGuard<Option<AppServer>>>,
+}
+
+impl Drop for CodexHold {
+    fn drop(&mut self) {
+        // Release the slot before the counter so a collector never sees "free" yet "locked".
+        drop(self.slot.take());
+        self.gate.epoch.fetch_add(1, Ordering::SeqCst);
+        self.gate.holds.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CodexGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            holds: AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
+            slot: Arc::default(),
+        })
+    }
+
+    /// Stops new collector polls, waits up to `wait` for one in flight, and stops the
+    /// collector's App Server. `None` when a poll does not finish in time.
+    pub(crate) async fn hold(self: &Arc<Self>, wait: Duration) -> Option<CodexHold> {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        match timeout(wait, self.slot.clone().lock_owned()).await {
+            Ok(mut slot) => {
+                if let Some(mut server) = slot.take() {
+                    server.kill().await;
+                }
+                Some(CodexHold {
+                    gate: self.clone(),
+                    slot: Some(slot),
+                })
+            }
+            Err(_) => {
+                self.holds.fetch_sub(1, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+}
+
+pub struct CodexCollector {
+    program: PathBuf,
+    home: PathBuf,
+    timeout: Duration,
+    gate: Arc<CodexGate>,
+    seen_epoch: u64,
+    next_id: u64,
+    failures: u32,
+    retry_at: Option<Instant>,
+    last_error: ErrorCode,
+}
+
+impl Drop for CodexCollector {
+    fn drop(&mut self) {
+        // A disabled or rebuilt collector leaves no App Server behind.
+        if let Ok(mut slot) = self.gate.slot.try_lock() {
+            slot.take();
+        }
+    }
+}
+
+impl CodexCollector {
+    pub fn new(program: PathBuf, home: PathBuf, timeout: Duration) -> Self {
+        Self {
+            program,
+            home,
+            timeout,
+            gate: CodexGate::new(),
+            seen_epoch: 0,
+            next_id: 1,
+            failures: 0,
+            retry_at: None,
+            last_error: ErrorCode::ProcessUnavailable,
+        }
+    }
+
+    /// Shares the server's gate with the sign-in session.
+    pub fn with_gate(mut self, gate: Arc<CodexGate>) -> Self {
+        self.seen_epoch = gate.epoch.load(Ordering::SeqCst);
+        self.gate = gate;
+        self
+    }
+
+    async fn poll(server: &mut AppServer) -> Result<Snapshot, ProviderError> {
+        server.initialize().await?;
+        // Ask Codex to perform its managed refresh. No token ever crosses this interface.
+        let account = server
+            .call("account/read", json!({"refreshToken": true}))
+            .await?;
+        match account.get("account") {
+            Some(Value::Null) => return Err(ProviderError::new(ErrorCode::Unauthenticated)),
+            Some(account) if account.get("type").and_then(Value::as_str) == Some("chatgpt") => {}
+            Some(account) if account.is_object() => {
+                return Err(ProviderError::new(ErrorCode::Unsupported));
+            }
+            _ => return Err(invalid_response()),
+        }
+        let response = server
+            .call(
+                "account/rateLimits/read",
+                json!({"supportsLunaReserve": false, "excludeResetCreditDetails": false}),
+            )
+            .await?;
+        normalize(response)
+    }
+
+    fn fail(&mut self, code: ErrorCode) -> ProviderError {
+        self.failures = self.failures.saturating_add(1);
+        let seconds =
+            (1_u64 << self.failures.saturating_sub(1).min(6)).min(MAX_RESTART_BACKOFF_SECONDS);
+        let delay = Duration::from_secs(seconds);
+        self.last_error = code;
+        self.retry_at = Some(Instant::now() + delay);
+        ProviderError::with_retry_after(code, delay)
+    }
+}
+
+impl Collector for CodexCollector {
+    async fn fetch(&mut self) -> Result<Snapshot, ProviderError> {
+        // A sign-in owns the credentials: not a failure, nothing is published.
+        if self.gate.holds.load(Ordering::SeqCst) > 0 {
+            return Err(ProviderError::deferred());
+        }
+        let epoch = self.gate.epoch.load(Ordering::SeqCst);
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.failures = 0;
+            self.retry_at = None;
+        }
+        if let Some(retry_at) = self.retry_at {
+            let remaining = retry_at.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                return Err(ProviderError::with_retry_after(self.last_error, remaining));
+            }
+        }
+        let Ok(mut slot) = self.gate.slot.clone().try_lock_owned() else {
+            return Err(ProviderError::deferred());
+        };
+        // Keep the child local while awaiting: cancelling this future kills it, rather than
+        // retaining an interrupted request that could poison the next poll.
+        let mut server = match slot.take() {
+            Some(server) => server,
+            None => match AppServer::spawn(&self.program, &self.home) {
+                Ok(mut server) => {
+                    server.next_id = self.next_id;
+                    server
+                }
+                Err(error) => return Err(self.fail(error.code)),
+            },
+        };
+        let result = timeout(self.timeout, Self::poll(&mut server)).await;
+        self.next_id = server.next_id;
+        match result {
+            Ok(Ok(snapshot)) => {
+                self.failures = 0;
+                self.retry_at = None;
+                *slot = Some(server);
+                Ok(snapshot)
+            }
+            result => {
+                let code = match result {
+                    Ok(Err(error)) => error.code,
+                    Err(_) => ErrorCode::Timeout,
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                server.kill().await;
+                Err(self.fail(code))
             }
         }
     }

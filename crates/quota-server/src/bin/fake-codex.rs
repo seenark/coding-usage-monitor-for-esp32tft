@@ -1,16 +1,49 @@
 //! Offline subprocess used by Codex protocol integration tests. No network or auth access.
 //! It refuses to start without an explicitly supplied synthetic scenario in CODEX_HOME.
+//!
+//! Device-code login scenario (`"login"` object, all keys optional):
+//! `url`/`code`: what `account/login/start` returns. Start is rejected with the usual
+//! `errorAt: "account/login/start"` + `error` scenario keys (e.g. code -32600).
+//! `startDelayMs`: delay before answering `account/login/start`.
+//! `complete`: `{"afterMs": n, "success": bool}`; absent means the login never completes.
+//! `accountReadDelayMs`: delay before answering `account/read`.
+//! `completeOnCancel`: the login is approved just as `account/login/cancel` arrives: the cancel
+//! answers `{"status":"notFound"}`, then auth.json is written and `success:true` is emitted.
+//! On success it writes `auth.json` in CODEX_HOME (only for a ChatGPT account) and `account/read` reports `accountAfter`
+//! (default a ChatGPT account). `account/login/cancel` is honoured: it answers
+//! `{"status":"canceled"}`, suppresses a pending completion and reports `success:false`.
+//! `login.pid` in CODEX_HOME holds the pid of the process that served `account/login/start`.
 
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
+/// Stdout shared with the login completion thread; every write is one locked unit.
+#[derive(Clone)]
+struct Out(Arc<Mutex<io::Stdout>>);
+impl Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.lock().unwrap().write_all(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().unwrap().flush()
+    }
+}
+
 fn emit(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    output.write_all(&bytes)?;
     output.flush()
 }
 
@@ -47,7 +80,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This marker is synthetic and must be discarded by the adapter's stderr policy.
     eprintln!("synthetic-stderr-secret-must-not-leak");
     let stdin = io::stdin();
-    let mut output = io::stdout().lock();
+    let mut output = Out(Arc::new(Mutex::new(io::stdout())));
+    let login = scenario.get("login").cloned().unwrap_or(Value::Null);
+    // Account reported once a scripted login has completed.
+    let account_override: Arc<Mutex<Option<Value>>> = Arc::default();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut login_id: Option<String> = None;
     let mut initialized = false;
     let mut initialization_requested = false;
     let mut seen_ids = HashSet::new();
@@ -82,9 +120,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "account/read" => {
                 assert!(initialized);
-                assert_eq!(request["params"]["refreshToken"], true);
+                assert!(request["params"]["refreshToken"].is_boolean());
+                if let Some(ms) = login["accountReadDelayMs"].as_u64() {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                let account = account_override.lock().unwrap().clone();
                 json!({
-                    "account": scenario.get("account").cloned().unwrap_or_else(|| json!({"type": "chatgpt", "email": "synthetic-personal-marker", "planType": "plus"})),
+                    "account": account.or_else(|| scenario.get("account").cloned()).unwrap_or_else(|| json!({"type": "chatgpt", "email": "synthetic-personal-marker", "planType": "plus"})),
                     "requiresOpenaiAuth": true
                 })
             }
@@ -153,9 +195,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 polls += 1;
                 response
             }
-            _ => panic!(
-                "the monitor must not invoke write, login, reset, purchase, or inference methods"
-            ),
+            "account/login/start" => {
+                assert!(initialized && !login.is_null());
+                assert_eq!(request["params"], json!({"type": "chatgptDeviceCode"}));
+                fs::write(home.join("login.pid"), std::process::id().to_string())?;
+                if let Some(ms) = login["startDelayMs"].as_u64() {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                let lid = "synthetic-login-id".to_owned();
+                login_id = Some(lid.clone());
+                if let Some(complete) = login.get("complete") {
+                    let (home, out) = (home.clone(), output.clone());
+                    let (override_account, cancelled) =
+                        (account_override.clone(), cancelled.clone());
+                    let (complete, lid) = (complete.clone(), lid.clone());
+                    let account_after = login.get("accountAfter").cloned();
+                    let write_auth = login["writeAuth"] == true;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(
+                            complete["afterMs"].as_u64().unwrap_or(0),
+                        ));
+                        if cancelled.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let success = complete["success"].as_bool().unwrap_or(true);
+                        let account_after = account_after.unwrap_or_else(
+                            || json!({"type": "chatgpt", "email": "synthetic-new-account", "planType": "plus"}),
+                        );
+                        if success && (account_after["type"] == "chatgpt" || write_auth) {
+                            fs::write(
+                                home.join("auth.json"),
+                                r#"{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-new-access"}}"#,
+                            )
+                            .unwrap();
+                        }
+                        if success {
+                            *override_account.lock().unwrap() = Some(account_after);
+                        }
+                        let mut out = out;
+                        let _ = emit(
+                            &mut out,
+                            &json!({"method": "account/login/completed", "params": {"loginId": lid, "success": success, "error": if success { Value::Null } else { json!("Login was not completed") }, "onboardingEntrypoint": null}, "emittedAtMs": 0}),
+                        );
+                    });
+                }
+                json!({
+                    "type": "chatgptDeviceCode",
+                    "loginId": lid,
+                    "verificationUrl": login.get("url").cloned().unwrap_or_else(|| json!("https://auth.example.test/codex/device")),
+                    "userCode": login.get("code").cloned().unwrap_or_else(|| json!("ABCD-12345")),
+                })
+            }
+            "account/login/cancel" => {
+                assert_eq!(login_id.as_deref(), request["params"]["loginId"].as_str());
+                cancelled.store(true, Ordering::SeqCst);
+                if login["completeOnCancel"] == true {
+                    fs::write(
+                        home.join("auth.json"),
+                        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-new-access"}}"#,
+                    )?;
+                    *account_override.lock().unwrap() = Some(
+                        json!({"type": "chatgpt", "email": "synthetic-new-account", "planType": "plus"}),
+                    );
+                    emit(
+                        &mut output,
+                        &json!({"id": id, "result": {"status": "notFound"}}),
+                    )?;
+                    emit(
+                        &mut output,
+                        &json!({"method": "account/login/completed", "params": {"loginId": login_id, "success": true, "error": null, "onboardingEntrypoint": null}, "emittedAtMs": 0}),
+                    )?;
+                    continue;
+                }
+                emit(
+                    &mut output,
+                    &json!({"id": id, "result": {"status": "canceled"}}),
+                )?;
+                emit(
+                    &mut output,
+                    &json!({"method": "account/login/completed", "params": {"loginId": login_id, "success": false, "error": "Login was not completed", "onboardingEntrypoint": null}, "emittedAtMs": 0}),
+                )?;
+                continue;
+            }
+            _ => panic!("the monitor must not invoke write, reset, purchase, or inference methods"),
         };
         if scenario["noise"].as_bool().unwrap_or(false) {
             emit(

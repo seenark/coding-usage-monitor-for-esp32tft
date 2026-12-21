@@ -29,6 +29,8 @@ struct Status {
     /// No fetch may start before this instant: Retry-After or exponential backoff after a failure.
     floor_ms: i64,
     requested: bool,
+    /// Credentials changed: the floor no longer applies to the next fetch.
+    fresh: bool,
 }
 impl Control {
     pub fn new() -> Arc<Self> {
@@ -61,6 +63,16 @@ impl Control {
         self.wake.notify_one();
         Ok(())
     }
+    /// Credentials changed (a sign-in ended): drops any Retry-After/backoff and fetches now.
+    pub fn credentials_changed(&self) {
+        {
+            let mut state = self.state();
+            state.requested = true;
+            state.fresh = true;
+            state.floor_ms = 0;
+        }
+        self.wake.notify_one();
+    }
     fn set_snapshot(&self, snapshot: &Snapshot) {
         self.state().snapshot = Some(snapshot.clone());
     }
@@ -69,8 +81,18 @@ impl Control {
         state.next_at_ms = next_at_ms;
         state.floor_ms = floor_ms;
     }
+    /// Forgets a request unless it came from a credentials change that a fetch in flight may predate.
     fn clear_request(&self) {
-        self.state().requested = false;
+        let mut state = self.state();
+        if !state.fresh {
+            state.requested = false;
+        }
+    }
+    fn take_fresh(&self) -> bool {
+        std::mem::take(&mut self.state().fresh)
+    }
+    fn fresh_pending(&self) -> bool {
+        self.state().fresh
     }
     fn take_request(&self) -> bool {
         std::mem::take(&mut self.state().requested)
@@ -235,7 +257,11 @@ impl Scheduler {
                     )
                     .await
                 {
-                    Wait::Go => {}
+                    Wait::Go => {
+                        if self.control.take_fresh() {
+                            floor_ms = 0;
+                        }
+                    }
                     Wait::Disabled => return true,
                     Wait::Shutdown => return false,
                 }
@@ -368,7 +394,9 @@ impl Scheduler {
                 _ = self.shutdown.changed() => return Wait::Shutdown,
                 changed = self.settings.changed() => if changed.is_err() { return Wait::Shutdown },
                 _ = self.control.wake.notified() => {
-                    if self.control.take_request() && now_ms() >= floor_ms {
+                    if self.control.take_request()
+                        && (self.control.fresh_pending() || now_ms() >= floor_ms)
+                    {
                         return Wait::Go;
                     }
                 }

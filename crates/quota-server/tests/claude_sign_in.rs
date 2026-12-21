@@ -7,6 +7,7 @@ use quota_server::{
     http::{self, AppState},
     mock::MockCollector,
     mqtt::Runtime,
+    passphrase::PassphraseGuard,
     providers::claude::ClaudeCollector,
     scheduler::{Control, Scheduler},
     settings::{DeviceSettings, ProviderMap, ProviderSettings, ServerSettings, Store},
@@ -111,6 +112,8 @@ struct Options {
     passphrase: Option<&'static str>,
     claude_enabled: bool,
     old_credentials: bool,
+    /// The usage endpoint answers its first request with a server error, putting Claude in backoff.
+    fail_first_hit: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -120,12 +123,12 @@ impl Default for Options {
                 link_wait: Duration::from_secs(3),
                 code_wait: Duration::from_secs(5),
                 status_wait: Duration::from_secs(5),
-                lockout_base: Duration::from_secs(1),
                 ..Timings::default()
             },
             passphrase: Some(PASSPHRASE),
             claude_enabled: false,
             old_credentials: true,
+            fail_first_hit: false,
         }
     }
 }
@@ -160,7 +163,7 @@ fn write_private(path: &Path, text: &str, mode: u32) {
 const OLD_CREDENTIALS: &str = r#"{"claudeAiOauth":{"accessToken":"sk-old-access","refreshToken":"sk-old-refresh","expiresAt":4102444800000,"scopes":["user:profile"]}}"#;
 
 /// Answers every request with the usage fixture.
-async fn upstream(hits: Arc<AtomicU32>) -> String {
+async fn upstream(hits: Arc<AtomicU32>, fail_first_hit: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -178,11 +181,15 @@ async fn upstream(hits: Arc<AtomicU32>) -> String {
                         Ok(read) => seen.extend_from_slice(&buffer[..read]),
                     }
                 }
-                hits.fetch_add(1, Ordering::SeqCst);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{USAGE}",
-                    USAGE.len()
-                );
+                let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
+                let response = if first && fail_first_hit {
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{USAGE}",
+                        USAGE.len()
+                    )
+                };
                 let _ = stream.write_all(response.as_bytes()).await;
             });
         }
@@ -271,21 +278,26 @@ async fn start(options: Options) -> Harness {
         scheduler(Provider::Codex, &codex).run(|_| Ok(MockCollector::new(Provider::Codex))),
     );
     let usage_hits = Arc::new(AtomicU32::new(0));
-    let upstream = upstream(usage_hits.clone()).await;
+    let upstream = upstream(usage_hits.clone(), options.fail_first_hit).await;
     let directory = config_dir.clone();
     tokio::spawn(scheduler(Provider::Claude, &claude).run(move |timeout| {
         ClaudeCollector::new(directory.clone(), timeout).map(|collector| {
             collector.with_endpoints(format!("{upstream}/usage"), format!("{upstream}/token"))
         })
     }));
+    let guard = PassphraseGuard::new(
+        passphrase_file,
+        Duration::from_secs(1),
+        Duration::from_secs(3600),
+    );
     let sign_in = SignIn::new(
         SignInConfig {
             binary: fake.join("claude"),
             config_dir: config_dir.clone(),
-            passphrase_file,
             timings: options.timings,
         },
         claude.clone(),
+        guard,
     );
     let state = Arc::new(AppState {
         mock: false,
@@ -298,6 +310,7 @@ async fn start(options: Options) -> Harness {
         publisher: mqtt.publisher.clone(),
         device_setup: None,
         sign_in: Some(sign_in),
+        codex_sign_in: None,
         web_dist_dir: path.join("web"),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -611,6 +624,32 @@ async fn successful_sign_in_replaces_credentials_and_claude_recovers() {
     assert!(h.usage_hits.load(Ordering::SeqCst) >= 1);
     let text = logs().lock().unwrap().clone();
     assert!(String::from_utf8_lossy(&text).contains("Claude sign-in state"));
+    assert_logs_clean();
+}
+
+#[tokio::test]
+async fn sign_in_during_error_backoff_polls_at_once() {
+    let h = start(Options {
+        claude_enabled: true,
+        fail_first_hit: true,
+        ..Options::default()
+    })
+    .await;
+    let failed = h
+        .claude_snapshot_until(|snapshot| snapshot["error_code"] == "upstream")
+        .await;
+    assert_eq!(failed["state"], "unavailable");
+    // The failure put Claude in a backoff of twenty minutes: a manual refresh is refused.
+    let refused = h.send(Method::POST, "/api/refresh/claude", None).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    let hits = h.usage_hits.load(Ordering::SeqCst);
+    let done = h.sign_in().await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+    let ok = h
+        .claude_snapshot_until(|snapshot| snapshot["state"] == "ok")
+        .await;
+    assert_eq!(ok["error_code"], Value::Null);
+    assert!(h.usage_hits.load(Ordering::SeqCst) > hits);
     assert_logs_clean();
 }
 

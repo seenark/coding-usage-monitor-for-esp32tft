@@ -1,7 +1,8 @@
 //! Admin app backend: JSON API under `/api`, static files and SPA fallback for everything else.
-//! No CORS (same origin). Only `/api/device-setup` and the Claude sign-in link return a secret;
+//! No CORS (same origin). Only `/api/device-setup` and the sign-in start responses return a secret;
 //! the sign-in routes other than status require the Sign-in passphrase.
 use crate::{
+    codex_sign_in::CodexSignIn,
     config::DeviceSetupConfig,
     mqtt::Publisher,
     scheduler::Control,
@@ -43,6 +44,8 @@ pub struct AppState {
     pub device_setup: Option<DeviceSetupConfig>,
     /// `None` when sign-in is not offered (mock mode): every sign-in route then answers 404.
     pub sign_in: Option<Arc<SignIn>>,
+    /// Same for Codex; the Codex sign-in is independent of Claude's.
+    pub codex_sign_in: Option<Arc<CodexSignIn>>,
     pub web_dist_dir: PathBuf,
 }
 impl AppState {
@@ -106,6 +109,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/claude-sign-in/start", post(sign_in_start))
         .route("/claude-sign-in/code", post(sign_in_code))
         .route("/claude-sign-in/cancel", post(sign_in_cancel))
+        .route("/codex-sign-in", get(codex_sign_in_status))
+        .route("/codex-sign-in/start", post(codex_sign_in_start))
+        .route("/codex-sign-in/cancel", post(codex_sign_in_cancel))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
             error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
@@ -317,6 +323,7 @@ fn refusal(refusal: Refusal) -> Response {
         Refusal::LinkTimeout => (StatusCode::BAD_GATEWAY, "link_timeout"),
         Refusal::StartFailed => (StatusCode::BAD_GATEWAY, "failed"),
         Refusal::Rejected(failure) => (StatusCode::UNPROCESSABLE_ENTITY, failure.code()),
+        Refusal::NotEnabled => (StatusCode::UNPROCESSABLE_ENTITY, "not_enabled"),
         Refusal::RateLimited(seconds) => {
             let mut response = ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -396,4 +403,46 @@ async fn sign_in_cancel(
         .await
         .map_err(refusal)?;
     Ok(Json(json!({"state": "idle"})))
+}
+
+/// Mock mode has no Codex sign-in service: the status says unavailable and the rest answer 404.
+async fn codex_sign_in_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (available, state, failure) = match &state.codex_sign_in {
+        Some(sign_in) => {
+            let view = sign_in.view().await;
+            (view.available, view.state, view.failure.map(|f| f.code()))
+        }
+        None => (false, "idle", None),
+    };
+    Json(json!({"available": available, "state": state, "failure": failure}))
+}
+
+fn codex_sign_in_service(state: &AppState) -> Result<&Arc<CodexSignIn>, Refusal> {
+    state.codex_sign_in.as_ref().ok_or(Refusal::Unavailable)
+}
+
+async fn codex_sign_in_start(
+    State(state): State<Arc<AppState>>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, Response> {
+    let sign_in = codex_sign_in_service(&state).map_err(refusal)?;
+    let passphrase = field(&body, "passphrase").map_err(refusal)?;
+    let started = sign_in.start(passphrase).await.map_err(refusal)?;
+    Ok(Json(json!({"url": started.url, "code": started.code})))
+}
+
+async fn codex_sign_in_cancel(
+    State(state): State<Arc<AppState>>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, Response> {
+    let sign_in = codex_sign_in_service(&state).map_err(refusal)?;
+    let (state, failure) = sign_in
+        .cancel(field(&body, "passphrase").map_err(refusal)?)
+        .await
+        .map_err(refusal)?;
+    let mut reply = json!({"state": state});
+    if let Some(failure) = failure {
+        reply["failure"] = json!(failure.code());
+    }
+    Ok(Json(reply))
 }
