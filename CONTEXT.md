@@ -73,7 +73,7 @@ One of the selectable arrangements in which the device shows usage. The operator
 _Avoid_: theme, screen
 
 **Provider sign-in**:
-The one-time act of the operator authorizing the server to read one provider's usage with their own subscription account. For Claude it is done in the Admin app and ends when the provider's own login flow accepts the operator's code. It expires on a provider-set date and must then be repeated.
+The one-time act of the operator authorizing the server to read one provider's usage with their own subscription account. It is done in the Admin app and ends when the provider's own login flow accepts it: for Claude, the operator pastes the code Anthropic shows; for Codex, the operator enters the code the Admin app shows on OpenAI's page. A failed Codex sign-in leaves the earlier login in place. A Claude login expires on a provider-set date; a Codex login lasts until the provider rejects its renewal. Either must then be repeated.
 _Avoid_: login (alone), auth, re-auth
 
 **Sign-in passphrase**:
