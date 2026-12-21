@@ -9,8 +9,8 @@ The terminal command stays as the fallback. Its docs warn not to run it during a
 
 **Blocked by:** 04 (Codex sign-in failures and lifecycle), 05 (Codex sign-in panel)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Auth guide and README updated in the existing language and style
-- [ ] Operations doc mentions the Codex "signing in" card state if it lists card states
-- [ ] Docs name ADR 0005
+- [x] Auth guide and README updated in the existing language and style
+- [x] Operations doc mentions the Codex "signing in" card state if it lists card states
+- [x] Docs name ADR 0005

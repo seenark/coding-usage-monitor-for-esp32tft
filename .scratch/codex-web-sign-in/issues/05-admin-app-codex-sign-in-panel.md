@@ -12,8 +12,8 @@ The panel learns the outcome by polling the status endpoint on the existing cade
 
 **Blocked by:** 03 (Codex sign-in happy path, which fixes the API contract)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Front-end unit tests, in the existing sign-in test style, cover state-to-UI mapping, including each failure code, and passphrase validation
-- [ ] The Claude panel's behaviour and its tests are unchanged
-- [ ] Visual check in a real browser against the mock API, covering every panel state and the card's signing-in state
+- [x] Front-end unit tests, in the existing sign-in test style, cover state-to-UI mapping, including each failure code, and passphrase validation
+- [x] The Claude panel's behaviour and its tests are unchanged
+- [x] Visual check in a real browser against the mock API, covering every panel state and the card's signing-in state

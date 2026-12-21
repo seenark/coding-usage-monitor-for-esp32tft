@@ -4,8 +4,8 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Claude sign-in endpoints behave identically; the existing Claude sign-in integration tests pass unchanged
-- [ ] One lockout state exists per server, ready to be counted across providers
-- [ ] No change to the setup script, compose file, or passphrase file location
+- [x] Claude sign-in endpoints behave identically; the existing Claude sign-in integration tests pass unchanged
+- [x] One lockout state exists per server, ready to be counted across providers
+- [x] No change to the setup script, compose file, or passphrase file location
