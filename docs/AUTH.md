@@ -16,6 +16,29 @@
 
 ## Codex ผ่านบัญชี ChatGPT
 
+ใช้ได้สองทาง ทางแรกคือ Admin app ทางที่สองคือ terminal เป็นทางสำรอง ใช้ device authorization ทางการของ Codex App Server ไม่ใช้ API key
+
+### จาก Admin app
+
+1. รัน `./scripts/setup.sh` ครั้งเดียว Sign-in passphrase เป็นไฟล์เดียวกับของ Claude (`deploy/state/secrets/claude-signin/passphrase`) ถ้าเคยตั้งไว้แล้วไม่ต้องทำอะไรเพิ่ม
+2. เริ่ม live server ก่อน การเข้าสู่ระบบผ่านเว็บใช้ได้เมื่อ server ทำงานเท่านั้น (mock server ไม่มี) แล้วเปิด Admin app ไปที่หน้า Codex
+3. กรอก Sign-in passphrase แล้วกด Start sign-in
+4. เปิดลิงก์ที่แสดงบนอุปกรณ์ใดก็ได้ ลงชื่อเข้าใช้ด้วยบัญชี ChatGPT ของคุณเอง แล้วพิมพ์รหัสครั้งเดียวที่หน้าเว็บนั้น
+5. หน้า Admin app แจ้งว่าสำเร็จเอง ไม่ต้องวางรหัสกลับ
+
+เมื่อสำเร็จ ข้อมูลการใช้งาน Codex จะรีเฟรชโดยไม่ต้อง restart การเข้าสู่ระบบไม่ได้เปิดตัวเก็บ Codex หากปิดอยู่ ต้องเปิดเอง
+
+ข้อควรรู้:
+
+- ต้องเปิด device-code login ในการตั้งค่าความปลอดภัย (Settings > Security) ของ ChatGPT หรือให้ผู้ดูแล workspace เปิดให้ ตาม [คู่มือยืนยันตัวตน Codex](https://developers.openai.com/codex/auth/) หน้าเว็บจะแจ้งเมื่อถูกปิดอยู่ ห้ามเปลี่ยนไปใช้ API key
+- ถ้าการเข้าสู่ระบบผ่านเว็บถูกยกเลิก หมดอายุ (15 นาที) หรือถูกปฏิเสธเพราะปิด device-code login อยู่ จะยังใช้ login Codex เดิมต่อ แต่ถ้าล้มเหลวหลังจากอนุมัติแล้ว login เดิมอาจถูกแทนที่แล้ว ให้เข้าสู่ระบบใหม่ หรือใช้คำสั่ง terminal หากการ์ด Codex ไม่กลับมาใช้งานได้ ส่วนการเข้าสู่ระบบด้วยบัญชี ChatGPT อื่นจะแทนที่บัญชีเดิม
+- ทำได้ทีละหนึ่งการเข้าสู่ระบบต่อผู้ให้บริการ Claude กับ Codex เข้าสู่ระบบพร้อมกันได้ การใส่ passphrase ผิดจนถูกล็อกมีผลร่วมกัน (ดูข้อกำหนดของ Claude ด้านล่าง)
+- ลิงก์ รหัส และ passphrase ไม่ถูกบันทึกใน log
+- หน้า Codex ไม่แสดงวันที่ login สิ้นสุด ให้เข้าสู่ระบบใหม่เมื่อการ์ด Codex แจ้งให้ทำ
+- ดูเหตุผลการออกแบบใน [ADR 0005](adr/0005-codex-sign-in-from-admin-app-via-app-server-device-code.md)
+
+### จาก terminal (ทางสำรอง)
+
 จากราก repository:
 
 ```sh
@@ -24,11 +47,13 @@
 ./scripts/auth.sh codex status
 ```
 
+อย่ารันคำสั่งนี้ขณะที่มีการเข้าสู่ระบบผ่านเว็บอยู่ คำสั่งหยุด server ก่อนเสมอ ซึ่งทำให้การเข้าสู่ระบบผ่านเว็บสิ้นสุด และล้าง (revoke) login Codex เดิมก่อนแสดงรหัส ถ้ายกเลิกกลางทาง Codex จะอยู่ในสถานะออกจากระบบ
+
 helper ใช้ Codex `0.161.0` และ device authorization ทางการ เปิด URL และกรอกรหัสชั่วคราวที่ CLI แสดงด้วยตนเองในเบราว์เซอร์ อย่าอัดวิดีโอ เก็บ transcript แชร์ URL/รหัส หรือส่ง output ไปยังระบบเก็บ logs เมื่อสำเร็จ helper ตรวจสถานะและแสดงเพียงผลสำเร็จ ไม่แสดง token หรือข้อมูลบัญชี
 
 หาก device authorization ถูกปิด ให้เปิดสิทธิ์ device-code login ในการตั้งค่าความปลอดภัยของ ChatGPT หรือขอผู้ดูแล workspace ตาม [คู่มือยืนยันตัวตน Codex](https://developers.openai.com/codex/auth/) ห้ามเปลี่ยนไปใช้ API key
 
-ทางเลือกทางการคือ browser login บนโฮสต์ที่ติดตั้ง Codex รุ่นเดียวกัน ใช้พื้นที่แยกชุดเดิมและหยุดเซิร์ฟเวอร์ก่อน ตัวอย่างนี้ใช้ `STATE_DIR=./state` หากปรับพาธให้แทนด้วยพาธจริง ห้ามเผยแพร่ callback port สู่ LAN หรืออินเทอร์เน็ต:
+ทางเลือกอีกทางของ terminal คือ browser login บนโฮสต์ที่ติดตั้ง Codex รุ่นเดียวกัน ใช้พื้นที่แยกชุดเดิมและหยุดเซิร์ฟเวอร์ก่อน ตัวอย่างนี้ใช้ `STATE_DIR=./state` หากปรับพาธให้แทนด้วยพาธจริง ห้ามเผยแพร่ callback port สู่ LAN หรืออินเทอร์เน็ต:
 
 ```sh
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live stop quota-server
@@ -57,7 +82,7 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile live up -
 ข้อควรรู้:
 
 - ใช้สำหรับผู้ดูแลคนเดียวบนเครือข่ายส่วนตัวเท่านั้น ห้ามเปิดให้ผู้อื่นใช้ นโยบายของ Anthropic ไม่อนุญาตให้แอปบุคคลที่สามเป็นตัวกลางของ credentials Claude.ai การส่งต่อรหัสใช้ครั้งเดียวเป็นพื้นที่สีเทาที่โปรเจกต์นี้ยอมรับ ดู [ADR 0004](adr/0004-claude-sign-in-from-admin-app-by-driving-official-cli.md)
-- Sign-in passphrase แยกจาก Cloudflare Access เก็บที่ `deploy/state/secrets/claude-signin/passphrase` (`0600`) ถ้าไม่มีไฟล์นี้ ส่วนควบคุมการเข้าสู่ระบบในหน้าเว็บจะใช้ไม่ได้ ถ้าทำ passphrase หาย ให้หยุด server ลบไฟล์นี้ รัน `./scripts/setup.sh` เพื่อสร้างและแสดงค่าใหม่ แล้วเริ่ม server ใหม่ คำสั่ง terminal `./scripts/auth.sh claude login` ใช้ได้ก่อน server ทำงาน
+- Sign-in passphrase แยกจาก Cloudflare Access และใช้ร่วมกับ Codex (ไฟล์เดียวกัน) เก็บที่ `deploy/state/secrets/claude-signin/passphrase` (`0600`) ถ้าไม่มีไฟล์นี้ ส่วนควบคุมการเข้าสู่ระบบในหน้าเว็บจะใช้ไม่ได้ ถ้าทำ passphrase หาย ให้หยุด server ลบไฟล์นี้ รัน `./scripts/setup.sh` เพื่อสร้างและแสดงค่าใหม่ แล้วเริ่ม server ใหม่ คำสั่ง terminal `./scripts/auth.sh claude login` ใช้ได้ก่อน server ทำงาน
 - ใส่ passphrase ผิดห้าครั้งจะถูกล็อกชั่วคราว เวลารอเพิ่มขึ้นทุกครั้งที่ถูกล็อก
 - ทำได้ทีละหนึ่งการเข้าสู่ระบบ หมดอายุเองใน 10 นาที ยกเลิกได้เฉพาะระหว่างรอรหัส ถ้าลิงก์ไม่ขึ้นใน 20 วินาที หน้าเว็บจะให้ใช้คำสั่งใน terminal
 - ถ้าเข้าสู่ระบบไม่สำเร็จ เซิร์ฟเวอร์ลบ credentials ที่เพิ่งเขียนทิ้ง ต้องเข้าสู่ระบบใหม่ทั้งหมด ไม่มีการกู้ของเดิม
@@ -84,7 +109,7 @@ Claude ใช้ endpoint แบบ private ที่ไม่ใช่ API ส�
 
 ## ยืนยันตัวตนใหม่
 
-ใช้หน้า Claude ใน Admin app หรือ `./scripts/auth.sh claude login` สำหรับ Claude และ `./scripts/auth.sh codex login` สำหรับ Codex เท่านั้น ไม่รัน `docker compose run auth` ขณะ live server ทำงาน และไม่รัน `./scripts/auth.sh claude login` ขณะมีการเข้าสู่ระบบผ่านเว็บอยู่ ถ้า auth ล้มเหลวให้แก้ไขแล้วรัน helper ใหม่ หลังตรวจสถานะสำเร็จจึงเริ่ม live serverด้วยคำสั่ง `up -d quota-server` ข้างต้น หากล็อกค้างหลังไฟดับ ตรวจว่าไม่มี helper ทำงานด้วย `docker compose --env-file deploy/.env -f deploy/compose.yaml --profile auth ps -a` ก่อนลบ `deploy/.auth-lock` ด้วย `rmdir`
+ใช้หน้า Codex หรือหน้า Claude ใน Admin app หรือ `./scripts/auth.sh codex login` / `./scripts/auth.sh claude login` เท่านั้น ไม่รัน `docker compose run auth` ขณะ live server ทำงาน และไม่รัน `./scripts/auth.sh codex login` หรือ `./scripts/auth.sh claude login` ขณะมีการเข้าสู่ระบบผ่านเว็บอยู่ ถ้า auth ล้มเหลวให้แก้ไขแล้วรัน helper ใหม่ หลังตรวจสถานะสำเร็จจึงเริ่ม live serverด้วยคำสั่ง `up -d quota-server` ข้างต้น หากล็อกค้างหลังไฟดับ ตรวจว่าไม่มี helper ทำงานด้วย `docker compose --env-file deploy/.env -f deploy/compose.yaml --profile auth ps -a` ก่อนลบ `deploy/.auth-lock` ด้วย `rmdir`
 
 ## สำรองแบบเข้ารหัส
 

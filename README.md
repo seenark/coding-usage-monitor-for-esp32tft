@@ -100,7 +100,7 @@ cd coding-usage-monitor-for-esp32tft
 HOST_UID=$(id -u) HOST_GID=$(id -g) ./scripts/setup.sh
 ```
 
-This creates `deploy/.env`, private state folders (mode `0700`), two random MQTT passwords and the Claude Sign-in passphrase. It never prints an MQTT password. It is safe to run again.
+This creates `deploy/.env`, private state folders (mode `0700`), two random MQTT passwords and the Sign-in passphrase (shared by Claude and Codex web sign-in). It never prints an MQTT password. It is safe to run again.
 
 The first run prints the Sign-in passphrase once, as `Claude sign-in passphrase (shown once, store it now)`. Save it in your password manager now. Later runs keep the same file and print nothing.
 
@@ -139,6 +139,8 @@ Login runs inside a helper container that stores credentials in `deploy/state/au
 ./scripts/auth.sh codex status    # expect: Subscription authentication verified.
 ```
 
+Prefer the Admin app? Skip this and use **Codex web sign-in** after step 5. Signing in does not turn Codex collection on if it is off. Use the terminal command above as the fallback.
+
 **Claude** (optional)
 
 The terminal command works before the server is up and needs no passphrase:
@@ -164,6 +166,19 @@ The first start downloads the prebuilt `quota-server` image (about 370 MB on dis
 
 Open `http://192.168.1.50:8080`. To turn Claude on, go to **Server settings**, switch Claude on and save. No restart is needed.
 
+**Codex web sign-in (optional).** The sign-in needs the live server. The demo server from step 3 does not offer it. It uses the official Codex device-code login and never an API key ([ADR 0005](docs/adr/0005-codex-sign-in-from-admin-app-via-app-server-device-code.md)).
+
+1. Open the Admin app and go to the **Codex** page.
+2. Enter the same Sign-in passphrase as for Claude, and press **Start sign-in**.
+3. Open the link on any device, sign in with your own ChatGPT account, and type the one-time code there.
+4. The page reports success by itself. Codex usage refreshes with no restart.
+
+- **Device-code login must be on.** Enable it in ChatGPT **Settings > Security**, or ask your workspace admin ([Codex authentication guide](https://developers.openai.com/codex/auth/)). The page tells you when it is off.
+- **A cancelled or expired (15 minutes) sign-in, or one refused because device-code login is off, keeps your earlier Codex login.** If a sign-in fails after you approved it, the earlier login may already be replaced; sign in again. Signing in with another ChatGPT account replaces the old one.
+- **Limits.** One sign-in per provider at a time. Claude and Codex can run at the same time. A wrong-passphrase lockout applies to both. The link, code and passphrase are never logged.
+- **No end date.** The Codex page shows no login end date. Sign in again when the Codex card says so.
+- Do not run `./scripts/auth.sh codex login` while a web sign-in is active. It stops the server first, and it revokes the existing Codex login before it shows a code. A cancelled terminal attempt leaves Codex signed out.
+
 **Claude web sign-in (optional).** Do this now that the server is running. The sign-in needs the live server. The demo server from step 3 does not offer it.
 
 1. Open the Admin app and go to the **Claude** page.
@@ -178,7 +193,7 @@ If you lost the passphrase: stop the server, delete `deploy/state/secrets/claude
 Do not run the terminal command from step 4 while a web sign-in is active. It stops the server first, which ends the web sign-in.
 
 - **One operator, private network.** Use this only for your own account on a network you control. Never offer it to other people. Anthropic's policy does not allow third-party apps to intermediate Claude.ai credentials, and relaying the one-time code is a gray area this project accepts ([ADR 0004](docs/adr/0004-claude-sign-in-from-admin-app-by-driving-official-cli.md)).
-- **The passphrase is separate from Cloudflare Access.** It is stored in `deploy/state/secrets/claude-signin/passphrase` (mode `0600`). Without that file the sign-in controls stay disabled.
+- **The passphrase is separate from Cloudflare Access.** It is shared with Codex web sign-in. It is stored in `deploy/state/secrets/claude-signin/passphrase` (mode `0600`). Without that file the sign-in controls stay disabled.
 - **Lockout.** Five wrong passphrases lock sign-in for a while. The wait grows with each lockout.
 - **Limits.** One sign-in at a time. It expires after 10 minutes. If the link does not appear within 20 seconds, the page tells you to use the terminal command.
 - **A failed sign-in removes the credentials it just wrote.** You then need to sign in again.
