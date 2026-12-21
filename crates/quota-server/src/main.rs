@@ -1,11 +1,16 @@
 use quota_core::{DataSource, Provider};
 use quota_server::{
     cache::Cache,
+    codex_sign_in::{CodexSignIn, CodexSignInConfig, Timings as CodexTimings},
     config::{Config, DeviceSetupConfig},
     http::{self, AppState},
     mock::MockCollector,
     mqtt,
-    providers::{claude::ClaudeCollector, codex::CodexCollector},
+    passphrase::PassphraseGuard,
+    providers::{
+        claude::ClaudeCollector,
+        codex::{CodexCollector, CodexGate},
+    },
     scheduler::{Control, Scheduler},
     settings::Store,
     sign_in::{SignIn, SignInConfig, Timings},
@@ -54,6 +59,7 @@ async fn serve() -> Result<(), &'static str> {
         control: control.clone(),
         shutdown: receiver.clone(),
     };
+    let gate = CodexGate::new();
     let mut tasks = Vec::with_capacity(3);
     if config.mock_mode {
         for (provider, control) in [(Provider::Codex, &codex), (Provider::Claude, &claude)] {
@@ -62,24 +68,47 @@ async fn serve() -> Result<(), &'static str> {
             ));
         }
     } else {
-        let (binary, home) = (config.codex_binary, config.codex_home);
+        let (binary, home) = (config.codex_binary.clone(), config.codex_home.clone());
+        let gate = gate.clone();
         tasks.push(tokio::spawn(scheduler(Provider::Codex, &codex).run(
-            move |timeout: Duration| Ok(CodexCollector::new(binary.clone(), home.clone(), timeout)),
+            move |timeout: Duration| {
+                Ok(CodexCollector::new(binary.clone(), home.clone(), timeout)
+                    .with_gate(gate.clone()))
+            },
         )));
         let directory = config.claude_config_dir.clone();
         tasks.push(tokio::spawn(scheduler(Provider::Claude, &claude).run(
             move |timeout: Duration| ClaudeCollector::new(directory.clone(), timeout),
         )));
     }
+    // One guard, so wrong passphrases on either provider's endpoints share one lockout.
+    let guard = PassphraseGuard::new(
+        config.claude_signin_passphrase_file,
+        Duration::from_secs(60),
+        Duration::from_secs(3600),
+    );
     let sign_in = (!config.mock_mode).then(|| {
         SignIn::new(
             SignInConfig {
                 binary: config.claude_binary,
                 config_dir: config.claude_config_dir,
-                passphrase_file: config.claude_signin_passphrase_file,
                 timings: Timings::default(),
             },
             claude.clone(),
+            guard.clone(),
+        )
+    });
+    let codex_sign_in = (!config.mock_mode).then(|| {
+        CodexSignIn::new(
+            CodexSignInConfig {
+                binary: config.codex_binary,
+                home: config.codex_home,
+                timings: CodexTimings::default(),
+            },
+            guard.clone(),
+            gate.clone(),
+            codex.clone(),
+            settings_rx.clone(),
         )
     });
     log_device_setup(config.admin.device_setup.as_ref());
@@ -94,6 +123,7 @@ async fn serve() -> Result<(), &'static str> {
         publisher: mqtt.publisher.clone(),
         device_setup: config.admin.device_setup,
         sign_in,
+        codex_sign_in,
         web_dist_dir: config.admin.web_dist_dir,
     });
     tasks.push(tokio::spawn(async move {

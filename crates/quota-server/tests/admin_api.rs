@@ -152,6 +152,7 @@ async fn start(codex_ok_calls: u32, with_dist: bool, device_setup: bool) -> Harn
             password_file: Some(root.join("mqtt-device-password")),
         }),
         sign_in: None,
+        codex_sign_in: None,
         web_dist_dir: dist,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
