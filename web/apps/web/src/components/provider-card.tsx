@@ -7,8 +7,10 @@ import { Panel } from "@/components/page";
 import { providerName, RefreshButton } from "@/components/refresh-button";
 import { StatusPill } from "@/components/status-pill";
 import { useClaudeSignIn } from "@/hooks/use-claude-sign-in";
+import { useCodexSignIn } from "@/hooks/use-codex-sign-in";
 import type { BankedResets, ProviderId, ProviderStatus } from "@/lib/api";
 import { cardPrompt } from "@/lib/claude-sign-in";
+import { cardPrompt as codexCardPrompt } from "@/lib/codex-sign-in";
 import { health, overviewWindows, percentLeft, resetLine, updatedLine } from "@/lib/format";
 import { derivePill, isLastKnown, problemText } from "@/lib/status";
 
@@ -33,7 +35,13 @@ export function ProviderCard({
   const name = providerName(id);
   const snapshot = provider?.snapshot ?? null;
   const { server } = useClaudeSignIn();
-  const signIn = id === "claude" ? cardPrompt(server, snapshot?.state) : null;
+  const { server: codexServer } = useCodexSignIn();
+  const claude = cardPrompt(server, snapshot?.state);
+  const codex = codexCardPrompt(codexServer, snapshot?.state);
+  const signIn =
+    id === "claude"
+      ? claude
+      : { signingIn: codex.signingIn, prompt: codex.reauth ? "reauth" : null };
   const derived = derivePill(provider, { reachable, serverMock, now });
   const pill = signIn?.signingIn ? { label: "Signing in", tone: "warn" as const } : derived;
   const problem = provider ? problemText(provider, name) : null;
@@ -44,7 +52,10 @@ export function ProviderCard({
     <Panel aria-labelledby={`card-${id}`} className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-3">
         <h2 id={`card-${id}`} className="flex items-center gap-2 text-base font-semibold">
-          <span aria-hidden className={cn("size-2.5 rounded-full", id === "claude" ? "bg-claude" : "bg-codex")} />
+          <span
+            aria-hidden
+            className={cn("size-2.5 rounded-full", id === "claude" ? "bg-claude" : "bg-codex")}
+          />
           {name}
         </h2>
         <StatusPill pill={pill} />
@@ -56,10 +67,10 @@ export function ProviderCard({
 
       {signIn?.prompt && !signIn.signingIn && (
         <Link
-          to="/claude"
+          to={id === "claude" ? "/claude" : "/codex"}
           className="flex min-h-11 items-center justify-between gap-2 rounded-lg border border-warn/40 px-3 text-sm font-medium text-warn hover:bg-muted"
         >
-          {signIn.prompt === "reauth" ? "Sign in to Claude" : "Login ends soon. Sign in again"}
+          {signIn.prompt === "reauth" ? `Sign in to ${name}` : "Login ends soon. Sign in again"}
           <ChevronRight className="size-4" aria-hidden />
         </Link>
       )}
@@ -77,7 +88,12 @@ export function ProviderCard({
           {windows.map((window) => (
             <div key={`${window.limit_id}/${window.key}`} className="flex flex-col gap-2">
               <div className="flex items-baseline gap-2">
-                <span className={cn("text-4xl font-semibold leading-none tabular-nums", TONE_TEXT[health(window)])}>
+                <span
+                  className={cn(
+                    "text-4xl font-semibold leading-none tabular-nums",
+                    TONE_TEXT[health(window)],
+                  )}
+                >
                   {percentLeft(window)}
                 </span>
                 <span className="text-sm text-muted-foreground">{window.label} left</span>
@@ -97,7 +113,9 @@ export function ProviderCard({
       )}
 
       <div className="mt-auto flex flex-wrap items-center justify-between gap-3 border-t pt-4">
-        <p className="text-sm text-muted-foreground">{updatedLine(snapshot?.fetched_at ?? null, now)}</p>
+        <p className="text-sm text-muted-foreground">
+          {updatedLine(snapshot?.fetched_at ?? null, now)}
+        </p>
         <div className="flex items-center gap-2">
           <RefreshButton provider={id} enabled={provider?.enabled ?? false} />
           <Link

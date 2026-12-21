@@ -7,6 +7,7 @@ import {
   parseStartResponse,
   type CodeResult,
 } from "./claude-sign-in";
+import { parseCodexCancel, parseCodexStatus, parseDeviceCode } from "./codex-sign-in";
 
 export type ProviderId = "claude" | "codex";
 export const PROVIDERS: readonly ProviderId[] = ["claude", "codex"];
@@ -159,8 +160,7 @@ export const api = {
   status: () => request<Status>("GET", "/api/status"),
   settings: () => request<ServerSettings>("GET", "/api/settings"),
   saveSettings: (value: ServerSettings) => request<unknown>("PUT", "/api/settings", value),
-  refresh: (provider: ProviderId) =>
-    request<unknown>("POST", `/api/refresh/${provider}`),
+  refresh: (provider: ProviderId) => request<unknown>("POST", `/api/refresh/${provider}`),
   device: () => request<DeviceConfig>("GET", "/api/device"),
   saveDevice: (value: DeviceConfig) => request<unknown>("PUT", "/api/device", value),
   deviceSetup: () => request<DeviceSetup>("GET", "/api/device-setup"),
@@ -176,11 +176,23 @@ export const api = {
         parseCancelResponse(json) ? true : null,
       ),
   },
+  codexSignIn: {
+    status: () => parsed(request<unknown>("GET", CODEX_SIGN_IN), parseCodexStatus),
+    // The passphrase travels only in the JSON body; the link and code come back once, in the start answer.
+    start: (passphrase: string) =>
+      parsed(request<unknown>("POST", `${CODEX_SIGN_IN}/start`, { passphrase }), parseDeviceCode),
+    cancel: (passphrase: string) =>
+      parsed(request<unknown>("POST", `${CODEX_SIGN_IN}/cancel`, { passphrase }), parseCodexCancel),
+  },
 };
 
 const SIGN_IN = "/api/claude-sign-in";
+const CODEX_SIGN_IN = "/api/codex-sign-in";
 
-async function parsed<T>(pending: Promise<unknown>, parse: (json: unknown) => T | null): Promise<T> {
+async function parsed<T>(
+  pending: Promise<unknown>,
+  parse: (json: unknown) => T | null,
+): Promise<T> {
   const value = parse(await pending);
   if (value === null) throw new ApiError(200, "invalid_response");
   return value;
