@@ -11,9 +11,9 @@
 
 **Blocked by:** 03 (Codex sign-in happy path)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Fake App Server scenarios added: start rejected with `invalid_request`, completion with failure, never completes, cancel honoured, non-ChatGPT account after completion
-- [ ] Integration tests cover each failure code. After every failure, the pre-existing credentials file is byte-identical
-- [ ] Integration tests cover: cancel ends the sign-in App Server process; expiry with shortened timings; a second start refused as busy; Codex and Claude sessions at the same time; lockout shared across both providers' endpoints; collector disabled with no poll after success
-- [ ] After every ending, the collector resumes polling with a fresh App Server
+- [x] Fake App Server scenarios added: start rejected with `invalid_request`, completion with failure, never completes, cancel honoured, non-ChatGPT account after completion
+- [x] Integration tests cover each failure code. After every failure, the pre-existing credentials file is byte-identical
+- [x] Integration tests cover: cancel ends the sign-in App Server process; expiry with shortened timings; a second start refused as busy; Codex and Claude sessions at the same time; lockout shared across both providers' endpoints; collector disabled with no poll after success
+- [x] After every ending, the collector resumes polling with a fresh App Server

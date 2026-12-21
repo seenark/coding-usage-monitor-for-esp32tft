@@ -13,11 +13,11 @@ The status endpoint is callable without the passphrase and never returns the lin
 
 **Blocked by:** 01 (Operator confirms device-code sign-in), 02 (Shared Sign-in passphrase guard)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The existing fake Codex App Server gains scripted device-code login scenarios: returns link and code, completes with success after a delay and writes credentials, and switches the account it reports to ChatGPT
-- [ ] Integration tests over real HTTP cover: refused without a passphrase file; wrong and right passphrase; start returns link and code while status never does; approval leads to succeeded and an immediate Codex poll by a freshly started collector App Server
-- [ ] The collector publishes no error during a session and recovers afterwards
-- [ ] Tests assert that the link, code, passphrase and App Server output are absent from responses and captured logs
-- [ ] Mock mode answers 404; Claude sign-in tests still pass
-- [ ] The Codex collector's module comment lists the methods the sign-in session adds
+- [x] The existing fake Codex App Server gains scripted device-code login scenarios: returns link and code, completes with success after a delay and writes credentials, and switches the account it reports to ChatGPT
+- [x] Integration tests over real HTTP cover: refused without a passphrase file; wrong and right passphrase; start returns link and code while status never does; approval leads to succeeded and an immediate Codex poll by a freshly started collector App Server
+- [x] The collector publishes no error during a session and recovers afterwards
+- [x] Tests assert that the link, code, passphrase and App Server output are absent from responses and captured logs
+- [x] Mock mode answers 404; Claude sign-in tests still pass
+- [x] The Codex collector's module comment lists the methods the sign-in session adds
