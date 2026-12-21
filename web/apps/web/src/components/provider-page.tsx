@@ -1,7 +1,7 @@
 import { cn } from "@web/ui/lib/utils";
 
 import { ClaudeSignInPanel } from "@/components/claude-sign-in-panel";
-import { CopyButton } from "@/components/copy-button";
+import { CodexSignInPanel } from "@/components/codex-sign-in-panel";
 import { Meter, TONE_TEXT } from "@/components/meter";
 import { PageHeader, Panel } from "@/components/page";
 import { bankedCountLabel } from "@/components/provider-card";
@@ -19,7 +19,7 @@ import {
   shortDuration,
   updatedLine,
 } from "@/lib/format";
-import { derivePill, isLastKnown, loginCommand, needsLogin, problemText } from "@/lib/status";
+import { derivePill, isLastKnown, needsLogin, problemText } from "@/lib/status";
 
 export function ProviderPage({ id }: { id: ProviderId }) {
   const { status, reachable, loaded, now } = useStatus();
@@ -57,19 +57,26 @@ export function ProviderPage({ id }: { id: ProviderId }) {
 
       <div className="flex flex-col gap-4">
         {problem && (
-          <Panel role="status" className={cn(pill.tone === "bad" ? "border-bad/40" : "border-warn/40")}>
-            <p className={cn("font-medium", pill.tone === "bad" ? "text-bad" : "text-warn")}>{problem}</p>
+          <Panel
+            role="status"
+            className={cn(pill.tone === "bad" ? "border-bad/40" : "border-warn/40")}
+          >
+            <p className={cn("font-medium", pill.tone === "bad" ? "text-bad" : "text-warn")}>
+              {problem}
+            </p>
           </Panel>
         )}
 
         {id === "claude" ? (
           <ClaudeSignInPanel />
         ) : (
-          needsLogin(snapshot) && <LoginHelp id={id} name={name} />
+          <CodexSignInPanel needsLogin={needsLogin(snapshot)} />
         )}
 
         {windows.length > 0 && isLastKnown(pill) && (
-          <p className="text-sm text-muted-foreground">Showing last-known usage, not a fresh reading.</p>
+          <p className="text-sm text-muted-foreground">
+            Showing last-known usage, not a fresh reading.
+          </p>
         )}
 
         {snapshot?.source === "mock" && (
@@ -87,7 +94,12 @@ export function ProviderPage({ id }: { id: ProviderId }) {
             <Panel key={`${window.limit_id}/${window.key}`} className="flex flex-col gap-3">
               <div className="flex items-baseline justify-between gap-3">
                 <h2 className="text-base font-semibold">{window.label}</h2>
-                <p className={cn("text-3xl font-semibold leading-none tabular-nums", TONE_TEXT[health(window)])}>
+                <p
+                  className={cn(
+                    "text-3xl font-semibold leading-none tabular-nums",
+                    TONE_TEXT[health(window)],
+                  )}
+                >
                   {percentLeft(window)}
                   <span className="ml-1.5 text-sm font-normal text-muted-foreground">left</span>
                 </p>
@@ -98,41 +110,28 @@ export function ProviderPage({ id }: { id: ProviderId }) {
               </p>
             </Panel>
           ))}
-          {snapshot?.banked_resets && pill.label !== "Off" && <BankedPanel bank={snapshot.banked_resets} now={now} />}
+          {snapshot?.banked_resets && pill.label !== "Off" && (
+            <BankedPanel bank={snapshot.banked_resets} now={now} />
+          )}
         </div>
 
         <Panel className="flex flex-col gap-1">
           <h2 className="text-base font-semibold">Refresh schedule</h2>
           <p className="text-muted-foreground">
-            {provider.enabled ? nextRefreshLine(provider.next_refresh_at, now) : "Turned off in Server settings."}
+            {provider.enabled
+              ? nextRefreshLine(provider.next_refresh_at, now)
+              : "Turned off in Server settings."}
           </p>
           {provider.retry_after_seconds ? (
             <p className="text-caution">
-              {name} asked the server to wait {shortDuration(provider.retry_after_seconds)}. The server never asks earlier.
+              {name} asked the server to wait {shortDuration(provider.retry_after_seconds)}. The
+              server never asks earlier.
             </p>
           ) : null}
           <p className="text-muted-foreground">Change the interval in Server settings.</p>
         </Panel>
       </div>
     </>
-  );
-}
-
-function LoginHelp({ id, name }: { id: ProviderId; name: string }) {
-  const command = loginCommand(id);
-  return (
-    <Panel className="flex flex-col gap-3">
-      <h2 className="text-base font-semibold">Sign in to {name} again</h2>
-      <p className="text-muted-foreground">
-        Run this on the machine that runs quota-server, then follow the prompts. Usage returns on the next refresh.
-      </p>
-      <div className="flex items-center gap-2">
-        <code className="min-w-0 flex-1 overflow-x-auto rounded-lg bg-background px-3 py-2.5 font-mono text-sm whitespace-nowrap">
-          {command}
-        </code>
-        <CopyButton text={command} label={`Copy ${name} sign-in command`} />
-      </div>
-    </Panel>
   );
 }
 
@@ -151,7 +150,10 @@ function BankedPanel({ bank, now }: { bank: BankedResets; now: number }) {
       <ul className="flex flex-col gap-1 text-sm text-muted-foreground">
         {expirations.map((expiry, index) => {
           const left = expiry - now;
-          const when = left <= 0 ? "Expired, waiting for refresh" : `in ${shortDuration(left)} (${localTime(expiry, now)})`;
+          const when =
+            left <= 0
+              ? "Expired, waiting for refresh"
+              : `in ${shortDuration(left)} (${localTime(expiry, now)})`;
           const label = partial && index === 0 ? "Known expiry" : "Expires";
           return <li key={expiry}>{left <= 0 ? when : `${label} ${when}`}</li>;
         })}
@@ -159,7 +161,8 @@ function BankedPanel({ bank, now }: { bank: BankedResets; now: number }) {
       </ul>
       {partial && (
         <p className="text-sm text-muted-foreground">
-          Some expiry dates were not reported. The nearest known date may not be the earliest of all.
+          Some expiry dates were not reported. The nearest known date may not be the earliest of
+          all.
         </p>
       )}
       {bank.details_status === "unavailable" && (
